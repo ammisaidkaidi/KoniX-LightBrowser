@@ -20,9 +20,12 @@ import android.graphics.drawable.BitmapDrawable
 object Icons {
     enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC }
 
-    fun get(ctx: Context, kind: Kind, dp: Int = 24): BitmapDrawable {
+    fun get(ctx: Context, kind: Kind, dp: Int = 24, raw: Boolean = false): BitmapDrawable {
         val density = ctx.resources.displayMetrics.density
-        val s = (dp * density).toInt().coerceAtLeast(24)
+        // v1.8.19: glyph sizes follow the user's interface size scale
+        // (Tools > Interface size...); raw=true is for the simulator's
+        // own preview, which passes pre-scaled values.
+        val s = (dp * density * (if (raw) 1f else ctx.uiScale(false))).toInt().coerceAtLeast(24)
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {

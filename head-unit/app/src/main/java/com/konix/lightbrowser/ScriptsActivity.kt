@@ -40,7 +40,7 @@ class ScriptsActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B0B0D"))
-            setPadding(kxDp(16), kxDp(16), kxDp(16), kxDp(16))
+            setPadding(kxPad(16), kxDp(16), kxDp(16), kxDp(16))
         }
         root.addView(TextView(this).apply {
             text = "Scripts run automatically when a page finishes loading."
@@ -48,7 +48,7 @@ class ScriptsActivity : Activity() {
         })
         globalBtn = Button(this).apply {
             konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxDp(10); bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(10); bottomMargin = kxPad(10) }
             setOnClickListener {
                 val off = !prefs.getBoolean("scripts_global_off", false)
                 prefs.edit().putBoolean("scripts_global_off", off).apply()
@@ -61,41 +61,41 @@ class ScriptsActivity : Activity() {
         root.addView(globalBtn)
         root.addView(Button(this).apply {
             text = "Add script"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { editScript(-1) }
         })
         root.addView(Button(this).apply {
             text = "Templates (built-in scripts)"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { showTemplates() }
         })
         root.addView(Button(this).apply {
             text = "Bridge permissions"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { showBridgePerms() }
         })
         root.addView(Button(this).apply {
             text = "Plugin rules (filters & cache)"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { showPluginRules() }
         })
         root.addView(Button(this).apply {
             text = "Exec allowlist (kx.exec)"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { showExecAllowlist() }
         })
         root.addView(Button(this).apply {
             text = "Exec log"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { showExecLog() }
         })
         val ioRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
         }
         ioRow.addView(Button(this).apply {
             text = "Import scripts"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kxDp(8) }
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kxPad(8) }
             setOnClickListener { pickImportFile() }
         })
         ioRow.addView(Button(this).apply {
@@ -106,15 +106,15 @@ class ScriptsActivity : Activity() {
         root.addView(ioRow)
         root.addView(Button(this).apply {
             text = "Import from URL"; konixBtn(this)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             setOnClickListener { importFromUrl() }
         })
         root.addView(EditText(this).apply {
             hint = "Search scripts (name or site)"
             setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#8E8E93")); textSize = 15f
-            setPadding(kxDp(14), kxDp(10), kxDp(14), kxDp(10))
+            setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
             background = GradientDrawable().apply { setColor(Color.parseColor("#1E1E22")); cornerRadius = 14f }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun afterTextChanged(s: android.text.Editable?) {
                     searchText = s?.toString()?.trim()?.lowercase() ?: ""
@@ -157,7 +157,7 @@ class ScriptsActivity : Activity() {
         if (list.isEmpty()) {
             listBox.addView(TextView(this).apply {
                 text = "No scripts yet.\n\nExample — hide Shorts shelves on YouTube:\nName: NoShorts\nSite: youtube.com\nCode:\ndocument.querySelectorAll('ytd-rich-shelf-renderer').forEach(e => e.remove())"
-                setTextColor(Color.GRAY); setPadding(kxDp(8), kxDp(16), kxDp(8), kxDp(8))
+                setTextColor(Color.GRAY); setPadding(kxPad(8), kxDp(16), kxDp(8), kxDp(8))
             })
             return
         }
@@ -168,7 +168,7 @@ class ScriptsActivity : Activity() {
         if (visible.isEmpty()) {
             listBox.addView(TextView(this).apply {
                 text = "No scripts match \"$searchText\"."
-                setTextColor(Color.GRAY); setPadding(kxDp(8), kxDp(16), kxDp(8), kxDp(8))
+                setTextColor(Color.GRAY); setPadding(kxPad(8), kxDp(16), kxDp(8), kxDp(8))
             })
             return
         }
@@ -176,8 +176,8 @@ class ScriptsActivity : Activity() {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply { setColor(Color.parseColor("#1E1E22")); cornerRadius = 14f }
-                setPadding(kxDp(14), kxDp(10), kxDp(14), kxDp(10))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+                setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             }
             card.addView(TextView(this).apply {
                 text = "${s.name}  —  ${if (s.enabled) "ON" else "OFF"}"
@@ -192,17 +192,17 @@ class ScriptsActivity : Activity() {
                 card.addView(TextView(this).apply {
                     text = "Last error: $err"
                     setTextColor(Color.parseColor("#FF7A6B")); textSize = 13f
-                    setPadding(0, kxDp(4), 0, 0)
+                    setPadding(0, kxPad(4), 0, 0)
                 })
             }
             fun btnRow(): LinearLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxDp(8) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(8) }
             }
             fun LinearLayout.smallBtn(label: String, fn: () -> Unit) {
                 addView(Button(this@ScriptsActivity).apply {
                     text = label; konixBtn(this); textSize = 13f
-                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kxDp(6) }
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kxPad(6) }
                     setOnClickListener { fn() }
                 })
             }
@@ -408,7 +408,7 @@ class ScriptsActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(kxDp(24), kxDp(8), kxDp(24), kxDp(8))
+            orientation = LinearLayout.VERTICAL; setPadding(kxPad(24), kxDp(8), kxDp(24), kxDp(8))
             addView(nameIn); addView(patIn); addView(trigBtn); addView(codeIn)
         }
         AlertDialog.Builder(this)

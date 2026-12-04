@@ -123,6 +123,19 @@ class MainActivity : Activity() {
                 bridge.fireEvent(if (type == "done") "downloadfinished" else "downloadfailed", detail)
             }
         }
+        // BtSync (v1.8.19): a link received over Bluetooth opens here.
+        BtSync.onLinkReceived = { url ->
+            try {
+                web.loadUrl(url)
+                Toast.makeText(this, "Link received — opening", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) { }
+        }
+        prefs.getString("bt_pending_link", null)?.let { pending ->
+            prefs.edit().remove("bt_pending_link").apply()
+            uiHandler.postDelayed({
+                if (::web.isInitialized) try { web.loadUrl(pending) } catch (e: Exception) { }
+            }, 800)
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         if (Build.VERSION.SDK_INT >= 33) {
             try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 77) } catch (e: Exception) {}
@@ -148,9 +161,9 @@ class MainActivity : Activity() {
 
         // --- Top bar (v1.3.5 style: near-black, bare line icons, pill address bar,
         // blue circular Go button — modelled on the reference Achour sent) ---
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(kxDp(12),kxDp(10),kxDp(12),kxDp(6)) }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(kxPad(12),kxDp(10),kxDp(12),kxDp(6)) }
         fun navBtn(txt: String, w: Int = 110, action: () -> Unit) = Button(this).apply {
-            text = txt; textSize = 20f; layoutParams = LinearLayout.LayoutParams(kxDp(w), kxDp(72)).apply { marginEnd = kxDp(6) }
+            text = txt; textSize = 20f; layoutParams = LinearLayout.LayoutParams(kxDp(w), kxDp(72)).apply { marginEnd = kxPad(6) }
             konixBtn(this)
             setOnClickListener { action() }
         }
@@ -164,10 +177,10 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
         urlBar = TextView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginStart = kxDp(6); marginEnd = kxDp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginStart = kxPad(6); marginEnd = kxPad(6) }
             textSize = 17f; isSingleLine = true
             background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
-            setPadding(kxDp(28), 0, kxDp(28), 0)
+            setPadding(kxPad(28), 0, kxDp(28), 0)
             gravity = Gravity.CENTER_VERTICAL
             setTextColor(Color.parseColor("#8E8E93"))
             text = "Search or address..."
@@ -180,7 +193,7 @@ class MainActivity : Activity() {
         bar.addView(imgBtn(Icons.Kind.DOWN) { startActivity(Intent(this, DownloadsActivity::class.java)) })
         bar.addView(imgBtn(Icons.Kind.MENU) { showMenu() })
         bar.addView(ImageButton(this).apply {
-            layoutParams = LinearLayout.LayoutParams(kxDp(64), kxDp(64)).apply { marginStart = kxDp(8) }
+            layoutParams = LinearLayout.LayoutParams(kxDp(64), kxDp(64)).apply { marginStart = kxPad(8) }
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#0A84FF")) }
             setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.ARROW, 22))
             scaleType = ImageView.ScaleType.CENTER
@@ -188,17 +201,17 @@ class MainActivity : Activity() {
         })
 
         // --- Quick bar: editable speed dial (long-press a button to change it) ---
-        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(kxDp(8),0,kxDp(8),kxDp(8)) }
+        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(kxPad(8),0,kxDp(8),kxDp(8)) }
         for (i in quickDefaults.indices) {
             val b = ImageButton(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxDp(6) }
+                layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxPad(6) }
                 setBackgroundColor(Color.TRANSPARENT)
                 // v1.8.2: quick icons at exactly 35dp (Achour's spec) —
                 // a 35dp bitmap at natural size (CENTER), so what he asked
                 // for is what is displayed, independent of button size.
                 scaleType = ImageView.ScaleType.CENTER
                 // v1.8.3: extra breathing room above/below the quick icons.
-                setPadding(kxDp(6), kxDp(16), kxDp(6), kxDp(16))
+                setPadding(kxPad(6), kxDp(16), kxDp(6), kxDp(16))
                 setImageDrawable(Icons.get(this@MainActivity, quickIcons[i], 35))
                 contentDescription = quickLabel(i)
                 setOnClickListener { web.loadUrl(quickUrl(i)) }
@@ -213,7 +226,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             setContentView(TextView(this).apply {
                 text = "WebView is not available on this device.\nUpdate or enable Android System WebView / Chrome, then reopen the app."
-                textSize = 20f; setTextColor(Color.WHITE); setPadding(kxDp(32), kxDp(32), kxDp(32), kxDp(32))
+                textSize = 20f; setTextColor(Color.WHITE); setPadding(kxPad(32), kxDp(32), kxDp(32), kxDp(32))
             })
             return
         }
@@ -682,7 +695,7 @@ class MainActivity : Activity() {
             if (text.isBlank()) return
             val tv = TextView(this).apply {
                 setText(text); textSize = 12f; setTextColor(Color.WHITE)
-                setPadding(kxDp(24), kxDp(16), kxDp(24), kxDp(16))
+                setPadding(kxPad(24), kxDp(16), kxDp(24), kxDp(16))
                 movementMethod = android.text.method.ScrollingMovementMethod.getInstance()
             }
             val sv = android.widget.ScrollView(this).apply { addView(tv) }
@@ -735,7 +748,7 @@ class MainActivity : Activity() {
     private fun threeDotsBitmap(big: Boolean): android.graphics.Bitmap {
         // v1.8.18: the dots scale with density (and the portrait x2
         // factor), matching the handle's dp-based size.
-        val s = (if (big) 2f else 1f) * resources.displayMetrics.density
+        val s = (if (big) 2f else 1f) * resources.displayMetrics.density * uiScale(false)
         val bmp = android.graphics.Bitmap.createBitmap((76 * s).toInt(), (24 * s).toInt(), android.graphics.Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(bmp)
         val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -763,9 +776,9 @@ class MainActivity : Activity() {
         quickView.setBackgroundColor(back)
         if (land) {
             quickView.orientation = LinearLayout.VERTICAL
-            quickView.setPadding(0, kxDp(16), 0, kxDp(16))
+            quickView.setPadding(0, kxPad(16), 0, kxDp(16))
             for (b in quickBtns) {
-                b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = kxDp(6) }
+                b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = kxPad(6) }
             }
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
@@ -793,10 +806,10 @@ class MainActivity : Activity() {
             }
         } else {
             quickView.orientation = LinearLayout.HORIZONTAL
-            quickView.setPadding(kxDp(8), 0, kxDp(8), kxDp(8))
+            quickView.setPadding(kxPad(8), 0, kxDp(8), kxDp(8))
             quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
             for (b in quickBtns) {
-                b.layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxDp(6) }
+                b.layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxPad(6) }
             }
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
@@ -841,7 +854,7 @@ class MainActivity : Activity() {
     }
 
     private fun editQuick(i: Int) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(kxDp(24), kxDp(12), kxDp(24), kxDp(4)) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(kxPad(24), kxDp(12), kxDp(24), kxDp(4)) }
         val labelIn = EditText(this).apply { setText(quickLabel(i)); hint = "Label" }
         val urlIn = EditText(this).apply { setText(quickUrl(i)); hint = "https://…" }
         box.addView(labelIn); box.addView(urlIn)
@@ -1330,18 +1343,18 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#141416"))
-            setPadding(kxDp(8), kxDp(8), kxDp(8), kxDp(8))
+            setPadding(kxPad(8), kxDp(8), kxDp(8), kxDp(8))
         }
         groups.forEachIndexed { gi, group ->
             if (gi > 0) col.addView(View(this).apply {
                 setBackgroundColor(Color.parseColor("#3A3A3E"))
-                layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply { topMargin = kxDp(8); bottomMargin = kxDp(8) }
+                layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply { topMargin = kxPad(8); bottomMargin = kxPad(8) }
             })
             for ((label, action) in group) {
                 col.addView(TextView(this).apply {
                     text = label; textSize = 17f
                     setTextColor(Color.parseColor("#EDEDF2"))
-                    setPadding(kxDp(20), kxDp(16), kxDp(20), kxDp(16))
+                    setPadding(kxPad(20), kxDp(16), kxDp(20), kxDp(16))
                     setOnClickListener { dlg.dismiss(); action() }
                 })
             }
@@ -1380,6 +1393,9 @@ class MainActivity : Activity() {
                         }
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
+                },
+                "Send link via Bluetooth" to {
+                    BtSync.sendLink(this, prefs, web.url, web.title)
                 },
                 "Copy link" to {
                     val url = web.url
@@ -1473,7 +1489,7 @@ class MainActivity : Activity() {
     }
 
     private fun showFind() {
-        val input = EditText(this).apply { setText(lastFind); hint = "Find in page…"; setPadding(kxDp(24), kxDp(8), kxDp(24), kxDp(8)) }
+        val input = EditText(this).apply { setText(lastFind); hint = "Find in page…"; setPadding(kxPad(24), kxDp(8), kxDp(24), kxDp(8)) }
         AlertDialog.Builder(this)
             .setTitle("Find in page (repeat with same text = next)")
             .setView(input)
@@ -1627,7 +1643,7 @@ class MainActivity : Activity() {
             val bar = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setBackgroundColor(Color.parseColor("#0B0B0D"))
-                setPadding(kxDp(8), kxDp(8), kxDp(8), kxDp(8))
+                setPadding(kxPad(8), kxDp(8), kxDp(8), kxDp(8))
             }
             bar.addView(Button(this).apply {
                 text = "Close"; konixBtn(this)
@@ -1637,7 +1653,7 @@ class MainActivity : Activity() {
             bar.addView(TextView(this).apply {
                 text = "Popup window"
                 setTextColor(Color.parseColor("#C7C7CC")); textSize = 15f
-                setPadding(kxDp(16), 0, 0, 0)
+                setPadding(kxPad(16), 0, 0, 0)
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(-1, -1)
             })
@@ -1792,7 +1808,7 @@ class MainActivity : Activity() {
         val seek = SeekBar(this).apply {
             max = 100
             progress = if (cur < 0) 60 else cur
-            setPadding(kxDp(32), kxDp(16), kxDp(32), kxDp(8))
+            setPadding(kxPad(32), kxDp(16), kxDp(32), kxDp(8))
         }
         AlertDialog.Builder(this)
             .setTitle("App brightness (10–100%)")
@@ -1891,7 +1907,7 @@ class MainActivity : Activity() {
                     val input = EditText(this).apply {
                         setText(prefs.getString("search_custom", "") ?: "")
                         hint = "https://example.com/search?q=%s"
-                        setPadding(kxDp(24), kxDp(8), kxDp(24), kxDp(8))
+                        setPadding(kxPad(24), kxDp(8), kxDp(24), kxDp(8))
                     }
                     AlertDialog.Builder(this).setTitle("Custom search URL")
                         .setView(input)
@@ -1917,7 +1933,7 @@ class MainActivity : Activity() {
         val input = EditText(this).apply {
             setText(prefs.getString("start_page", "") ?: "")
             hint = "Leave empty to reset to the default home"
-            setPadding(kxDp(24), kxDp(8), kxDp(24), kxDp(8))
+            setPadding(kxPad(24), kxDp(8), kxDp(24), kxDp(8))
         }
         AlertDialog.Builder(this)
             .setTitle("Start page")
@@ -2204,6 +2220,7 @@ class MainActivity : Activity() {
                 "Screenshot" to { ScreenshotModule.capture(this, web) }
             ),
             listOf(
+                "Interface size..." to { showUiSize() },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -2264,6 +2281,101 @@ class MainActivity : Activity() {
                 "Import backup" to { importBackupPicker() }
             )
         ))
+    }
+
+    // ---------- interface size simulator (v1.8.19) ----------
+    /** Achour asked for an in-app simulator instead of a fixed scale:
+     *  two sliders (element size, padding) with a live miniature preview
+     *  of the bar + quick row. Apply saves ui_scale / ui_pad_scale and
+     *  recreates the activity so every screen picks the values up. Each
+     *  device keeps its own values. */
+    private fun showUiSize() {
+        val density = resources.displayMetrics.density
+        var sizePct = (prefs.getFloat("ui_scale", 1f) * 100).toInt()
+        var padPct = (prefs.getFloat("ui_pad_scale", 1f) * 100).toInt()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+        }
+        val sizeLabel = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f }
+        val sizeBar = SeekBar(this).apply { max = 70 }
+        val padLabel = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f }
+        val padBar = SeekBar(this).apply { max = 100 }
+        val preview = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#1E1E22"))
+        }
+        val pBarRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val pBack = ImageButton(this).apply { setBackgroundColor(Color.TRANSPARENT); scaleType = ImageView.ScaleType.CENTER }
+        val pPill = TextView(this).apply {
+            setTextColor(Color.parseColor("#8E8E93")); text = "youtube"; gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
+        }
+        val pGo = ImageButton(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#0A84FF")) }
+            scaleType = ImageView.ScaleType.CENTER
+        }
+        pBarRow.addView(pBack); pBarRow.addView(pPill); pBarRow.addView(pGo)
+        val pQuick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val pKinds = listOf(Icons.Kind.HOME, Icons.Kind.MAPS, Icons.Kind.MUSIC, Icons.Kind.VIDEO, Icons.Kind.RADIO)
+        val pQuickBtns = pKinds.map {
+            ImageButton(this).apply { setBackgroundColor(Color.TRANSPARENT); scaleType = ImageView.ScaleType.CENTER }
+        }
+        for (b in pQuickBtns) pQuick.addView(b)
+        preview.addView(pBarRow); preview.addView(pQuick)
+
+        fun render() {
+            val sf = sizePct / 100f; val pf = padPct / 100f
+            fun sz(v: Int) = (v * density * sf).toInt()
+            fun pd(v: Int) = (v * density * pf).toInt()
+            sizeLabel.text = "Size: $sizePct%"
+            padLabel.text = "Padding: $padPct%"
+            preview.setPadding(pd(8), pd(8), pd(8), pd(8))
+            pBack.layoutParams = LinearLayout.LayoutParams(sz(64), sz(64))
+            pBack.setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.BACK, (22 * sf).toInt().coerceAtLeast(8), raw = true))
+            pPill.layoutParams = LinearLayout.LayoutParams(0, sz(64), 1f).apply { marginStart = pd(6); marginEnd = pd(6) }
+            pPill.setPadding(pd(28), 0, pd(28), 0)
+            pGo.layoutParams = LinearLayout.LayoutParams(sz(64), sz(64))
+            pGo.setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.ARROW, (22 * sf).toInt().coerceAtLeast(8), raw = true))
+            pQuickBtns.forEachIndexed { i, b ->
+                b.layoutParams = LinearLayout.LayoutParams(0, sz(104), 1f).apply { marginEnd = pd(6) }
+                b.setPadding(pd(6), pd(16), pd(6), pd(16))
+                b.setImageDrawable(Icons.get(this@MainActivity, pKinds[i], (35 * sf).toInt().coerceAtLeast(8), raw = true))
+            }
+        }
+        val listener = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (sb === sizeBar) sizePct = progress + 50 else padPct = progress + 50
+                render()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) { }
+            override fun onStopTrackingTouch(sb: SeekBar?) { }
+        }
+        sizeBar.setOnSeekBarChangeListener(listener)
+        padBar.setOnSeekBarChangeListener(listener)
+        col.addView(sizeLabel); col.addView(sizeBar)
+        col.addView(padLabel); col.addView(padBar)
+        col.addView(preview, LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(12) })
+        sizeBar.progress = sizePct - 50
+        padBar.progress = padPct - 50
+        render()
+        AlertDialog.Builder(this)
+            .setTitle("Interface size")
+            .setView(col)
+            .setPositiveButton("Apply") { _, _ ->
+                prefs.edit()
+                    .putFloat("ui_scale", sizePct / 100f)
+                    .putFloat("ui_pad_scale", padPct / 100f)
+                    .apply()
+                recreate()
+            }
+            .setNeutralButton("Reset") { _, _ ->
+                prefs.edit().putFloat("ui_scale", 1f).putFloat("ui_pad_scale", 1f).apply()
+                recreate()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------- permissions (v1.8.4) ----------
@@ -2414,7 +2526,7 @@ class MainActivity : Activity() {
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
-            setPadding(kxDp(14), kxDp(10), kxDp(10), kxDp(10))
+            setPadding(kxPad(14), kxDp(10), kxDp(10), kxDp(10))
         }
         fun bareIcon(kind: Icons.Kind, action: () -> Unit) = ImageButton(this).apply {
             layoutParams = LinearLayout.LayoutParams(kxDp(64), kxDp(64))
@@ -2433,7 +2545,7 @@ class MainActivity : Activity() {
                 val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
                     textSize = 17f
                     setTextColor(Color.WHITE)
-                    setPadding(kxDp(24), kxDp(16), kxDp(24), kxDp(16))
+                    setPadding(kxPad(24), kxDp(16), kxDp(24), kxDp(16))
                     setBackgroundColor(Color.parseColor("#26262B"))
                 }
                 tv.text = getItem(pos)
@@ -2459,7 +2571,7 @@ class MainActivity : Activity() {
         val field = AutoCompleteTextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, kxDp(72), 1f)
             setBackgroundColor(Color.TRANSPARENT)
-            setPadding(kxDp(10), 0, kxDp(10), 0)
+            setPadding(kxPad(10), 0, kxDp(10), 0)
             textSize = 19f; isSingleLine = true
             setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#8E8E93"))
             hint = "Search or address..."
@@ -2491,11 +2603,11 @@ class MainActivity : Activity() {
         col.addView(pill)
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxDp(26) }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(26) }
         }
         fun actionBtn(label: String, action: () -> Unit) = TextView(this).apply {
             text = label; textSize = 17f; setTextColor(Color.parseColor("#E5E5EA"))
-            setPadding(kxDp(36), kxDp(14), kxDp(36), kxDp(14))
+            setPadding(kxPad(36), kxDp(14), kxDp(36), kxDp(14))
             setOnClickListener { action() }
         }
         actions.addView(actionBtn("Copy") {
@@ -2580,6 +2692,7 @@ class MainActivity : Activity() {
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
         DownloadManager.eventListener = null
         BtSync.stopServer()
+        BtSync.onLinkReceived = null
         uiHandler.removeCallbacks(hideRunnable)
         if (::web.isInitialized) web.destroy()
         super.onDestroy()
@@ -2601,7 +2714,16 @@ class MainActivity : Activity() {
  * high-density Honor they looked smaller. Numbers are unchanged from
  * the px era — only the unit changed.
  */
-fun Context.kxDp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+fun Context.uiScale(pad: Boolean): Float = try {
+    getSharedPreferences("lb_prefs", Context.MODE_PRIVATE)
+        .getFloat(if (pad) "ui_pad_scale" else "ui_scale", 1f)
+} catch (e: Exception) { 1f }
+
+fun Context.kxDp(v: Int): Int =
+    (v * resources.displayMetrics.density * uiScale(false)).toInt().coerceAtLeast(0)
+
+fun Context.kxPad(v: Int): Int =
+    (v * resources.displayMetrics.density * uiScale(true)).toInt().coerceAtLeast(0)
 
 fun konixBtn(b: Button) {
     b.setTextColor(Color.WHITE)

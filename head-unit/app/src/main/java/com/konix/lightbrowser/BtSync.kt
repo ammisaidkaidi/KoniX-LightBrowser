@@ -65,34 +65,44 @@ object BtSync {
 
     @Volatile private var serverSocket: BluetoothServerSocket? = null
 
+    /** Set by MainActivity: a link received over Bluetooth opens here. */
+    @Volatile var onLinkReceived: ((String) -> Unit)? = null
+
     // ---------------- entry ----------------
+
+    /** Shared entry gate: adapter present, Bluetooth on, runtime
+     *  permission granted. Returns null after explaining otherwise. */
+    private fun gate(act: Activity): BluetoothAdapter? {
+        val adapter = adapterOf(act)
+        if (adapter == null) { toast(act, "This device has no Bluetooth"); return null }
+        if (!adapter.isEnabled) {
+            AlertDialog.Builder(act)
+                .setTitle("Bluetooth is off")
+                .setMessage("Turn Bluetooth on to reach your other KoniX device.")
+                .setPositiveButton("Bluetooth settings") { _, _ ->
+                    try { act.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                    catch (e: Exception) { toast(act, "Could not open Bluetooth settings") }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return null
+        }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            act.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            try {
+                act.requestPermissions(
+                    arrayOf(Manifest.permission.BLUETOOTH_CONNECT,
+                            Manifest.permission.BLUETOOTH_SCAN), REQ_BT)
+            } catch (e: Exception) { }
+            toast(act, "Grant the Bluetooth permission, then try again")
+            return null
+        }
+        return adapter
+    }
 
     fun showSync(act: Activity, prefs: SharedPreferences) {
         try {
-            val adapter = adapterOf(act)
-            if (adapter == null) { toast(act, "This device has no Bluetooth"); return }
-            if (!adapter.isEnabled) {
-                AlertDialog.Builder(act)
-                    .setTitle("Bluetooth is off")
-                    .setMessage("Turn Bluetooth on to sync cookies with your other KoniX device.")
-                    .setPositiveButton("Bluetooth settings") { _, _ ->
-                        try { act.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
-                        catch (e: Exception) { toast(act, "Could not open Bluetooth settings") }
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-                return
-            }
-            if (Build.VERSION.SDK_INT >= 31 &&
-                act.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                try {
-                    act.requestPermissions(
-                        arrayOf(Manifest.permission.BLUETOOTH_CONNECT,
-                                Manifest.permission.BLUETOOTH_SCAN), REQ_BT)
-                } catch (e: Exception) { }
-                toast(act, "Grant the Bluetooth permission, then tap Sync again")
-                return
-            }
+            val adapter = gate(act) ?: return
             AlertDialog.Builder(act)
                 .setTitle("Cookie sync (Bluetooth)")
                 .setItems(arrayOf(
@@ -204,7 +214,7 @@ object BtSync {
                 if (w == 0) {
                     val sites = collectCookies(prefs, hosts)
                     if (sites.length() == 0) toast(act, "No live cookies found on any site")
-                    else pickDevice(act, prefs, adapter, sites)
+                    else pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "cookies", JSONObject().put("cookies", sites)) }
                 } else {
                     val checked = BooleanArray(hosts.size) { i -> prefs.contains("cookies_" + hosts[i]) }
                     AlertDialog.Builder(act)
@@ -214,7 +224,7 @@ object BtSync {
                             val sel = hosts.filterIndexed { i, _ -> checked[i] }
                             val sites = collectCookies(prefs, sel)
                             if (sites.length() == 0) toast(act, "Nothing to send for the chosen sites")
-                            else pickDevice(act, prefs, adapter, sites)
+                            else pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "cookies", JSONObject().put("cookies", sites)) }
                         }
                         .setNegativeButton("Cancel", null)
                         .show()
@@ -224,22 +234,22 @@ object BtSync {
             .show()
     }
 
-    private fun pickDevice(act: Activity, prefs: SharedPreferences, adapter: BluetoothAdapter, sites: JSONObject) {
+    private fun pickDevice(act: Activity, adapter: BluetoothAdapter, send: (BluetoothDevice) -> Unit) {
         val bonded = try { adapter.bondedDevices?.toList() ?: emptyList() }
             catch (e: Exception) { emptyList() }
-        if (bonded.isEmpty()) { discoverAndPick(act, prefs, adapter, sites); return }
+        if (bonded.isEmpty()) { discoverAndPick(act, adapter, send); return }
         val labels = bonded.map { deviceName(it) } + "Search for devices…"
         AlertDialog.Builder(act)
             .setTitle("Send to which device?")
             .setItems(labels.toTypedArray()) { _, w ->
-                if (w < bonded.size) doSend(act, adapter, bonded[w], sites)
-                else discoverAndPick(act, prefs, adapter, sites)
+                if (w < bonded.size) send(bonded[w])
+                else discoverAndPick(act, adapter, send)
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun discoverAndPick(act: Activity, prefs: SharedPreferences, adapter: BluetoothAdapter, sites: JSONObject) {
+    private fun discoverAndPick(act: Activity, adapter: BluetoothAdapter, send: (BluetoothDevice) -> Unit) {
         if (Build.VERSION.SDK_INT >= 31 &&
             act.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
             toast(act, "The Bluetooth scan permission is needed to search — grant it and try again"); return
@@ -262,7 +272,7 @@ object BtSync {
                             AlertDialog.Builder(act)
                                 .setTitle("Send to which device?")
                                 .setItems(found.map { deviceName(it) }.toTypedArray()) { _, w ->
-                                    doSend(act, adapter, found[w], sites)
+                                    send(found[w])
                                 }
                                 .setNegativeButton("Cancel", null)
                                 .show()
@@ -293,7 +303,7 @@ object BtSync {
             .show()
     }
 
-    private fun doSend(act: Activity, adapter: BluetoothAdapter, device: BluetoothDevice, sites: JSONObject) {
+    private fun doSend(act: Activity, adapter: BluetoothAdapter, device: BluetoothDevice, kind: String, packet: JSONObject) {
         thread {
             var sock: BluetoothSocket? = null
             val statusRef = java.util.concurrent.atomic.AtomicReference<AlertDialog?>(null)
@@ -312,7 +322,7 @@ object BtSync {
                 act.runOnUiThread {
                     try {
                         statusRef.set(AlertDialog.Builder(act)
-                            .setTitle("Sending cookies")
+                            .setTitle(if (kind == "link") "Sending link" else "Sending cookies")
                             .setMessage("Connected to ${deviceName(device)}.\n\nCode: $code\n\n" +
                                 "Accept on the other device only if it shows the same code.")
                             .setNegativeButton("Cancel") { _, _ ->
@@ -325,9 +335,11 @@ object BtSync {
                 latch.await(2, TimeUnit.SECONDS)
                 val hello = JSONObject()
                     .put("hello", 1)
+                    .put("kind", kind)
                     .put("name", localName(adapter))
                     .put("code", code)
-                    .put("count", sites.length())
+                if (kind == "cookies") hello.put("count", packet.optJSONObject("cookies")?.length() ?: 0)
+                if (kind == "link") hello.put("title", packet.optString("title"))
                 writeFrame(out, hello.toString().toByteArray(Charsets.UTF_8))
                 val resp = JSONObject(String(readFrame(inp), Charsets.UTF_8))
                 if (!resp.optBoolean("accept", false)) {
@@ -335,13 +347,16 @@ object BtSync {
                     toast(act, "The other device declined the transfer")
                     return@thread
                 }
-                val packet = JSONObject().put("cookies", sites)
                 writeFrame(out, packet.toString().toByteArray(Charsets.UTF_8))
                 val ack = JSONObject(String(readFrame(inp), Charsets.UTF_8))
                 dismissStatus()
-                val n = ack.optInt("ack", -1)
-                toast(act, if (n >= 0) "Cookies sent — applied for $n sites on ${deviceName(device)}"
-                           else "Cookies sent to ${deviceName(device)}")
+                if (kind == "link") {
+                    toast(act, "Link sent to ${deviceName(device)}")
+                } else {
+                    val n = ack.optInt("ack", -1)
+                    toast(act, if (n >= 0) "Cookies sent — applied for $n sites on ${deviceName(device)}"
+                               else "Cookies sent to ${deviceName(device)}")
+                }
             } catch (e: Exception) {
                 dismissStatus()
                 toast(act, "Send failed: ${e.message} — is the other KoniX listening (Receive)?")
@@ -349,6 +364,15 @@ object BtSync {
                 try { sock?.close() } catch (e: Exception) { }
             }
         }
+    }
+
+    /** Share the current page's link with the other KoniX (v1.8.19):
+     *  same channel and code-accept as cookies; the receiver opens it. */
+    fun sendLink(act: Activity, prefs: SharedPreferences, url: String?, title: String?) {
+        if (url.isNullOrBlank()) { toast(act, "No page loaded"); return }
+        val adapter = try { gate(act) } catch (e: Exception) { null } ?: return
+        val packet = JSONObject().put("link", url).put("title", title ?: "")
+        pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "link", packet) }
     }
 
     // ---------------- receive flow ----------------
@@ -383,6 +407,7 @@ object BtSync {
             val out = DataOutputStream(sock.outputStream)
             val hello = JSONObject(String(readFrame(inp), Charsets.UTF_8))
             if (!hello.has("hello")) return
+            val kind = hello.optString("kind", "cookies")
             val name = hello.optString("name", "Other device")
             val code = hello.optInt("code", 0)
             val count = hello.optInt("count", 0)
@@ -390,10 +415,17 @@ object BtSync {
             val latch = CountDownLatch(1)
             act.runOnUiThread {
                 try {
-                    AlertDialog.Builder(act)
-                        .setTitle("Receive cookies?")
-                        .setMessage("$name wants to send cookies for $count sites.\n\nCode: $code\n\n" +
-                            "Accept only if the same code shows on the sending device.")
+                    val b = AlertDialog.Builder(act)
+                    if (kind == "link") {
+                        b.setTitle("Open link from $name?")
+                            .setMessage("${hello.optString("title")}\n\nAccept to open this link here.\n\nCode: $code\n\n" +
+                                "Accept only if the same code shows on the sending device.")
+                    } else {
+                        b.setTitle("Receive cookies?")
+                            .setMessage("$name wants to send cookies for $count sites.\n\nCode: $code\n\n" +
+                                "Accept only if the same code shows on the sending device.")
+                    }
+                    b
                         .setPositiveButton("Accept") { _, _ -> accepted.set(true); latch.countDown() }
                         .setNegativeButton("Decline") { _, _ -> latch.countDown() }
                         .setOnCancelListener { latch.countDown() }
@@ -404,10 +436,23 @@ object BtSync {
             writeFrame(out, JSONObject().put("accept", accepted.get()).toString().toByteArray(Charsets.UTF_8))
             if (!accepted.get()) return
             val packet = JSONObject(String(readFrame(inp), Charsets.UTF_8))
-            val sites = packet.optJSONObject("cookies") ?: JSONObject()
-            val applied = applyReceived(prefs, sites)
-            writeFrame(out, JSONObject().put("ack", applied).toString().toByteArray(Charsets.UTF_8))
-            toast(act, "Received cookies for $applied sites from $name")
+            if (kind == "link") {
+                val url = packet.optString("link")
+                writeFrame(out, JSONObject().put("ack", 1).toString().toByteArray(Charsets.UTF_8))
+                if (url.isNotBlank()) {
+                    val cb = onLinkReceived
+                    if (cb != null) act.runOnUiThread { try { cb(url) } catch (e: Exception) { } }
+                    else {
+                        prefs.edit().putString("bt_pending_link", url).apply()
+                        toast(act, "Link received from $name — open the browser to view it")
+                    }
+                }
+            } else {
+                val sites = packet.optJSONObject("cookies") ?: JSONObject()
+                val applied = applyReceived(prefs, sites)
+                writeFrame(out, JSONObject().put("ack", applied).toString().toByteArray(Charsets.UTF_8))
+                toast(act, "Received cookies for $applied sites from $name")
+            }
         } catch (e: Exception) {
             // A failed or abandoned incoming transfer must never disturb
             // the app — the listener loop simply continues.

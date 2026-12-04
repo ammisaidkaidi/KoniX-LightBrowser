@@ -42,7 +42,7 @@ class DownloadsActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B0B0D"))
-            setPadding(kxDp(16), kxDp(12), kxDp(16), kxDp(12))
+            setPadding(kxPad(16), kxDp(12), kxDp(16), kxDp(12))
         }
         val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         titleRow.addView(TextView(this).apply {
@@ -71,7 +71,7 @@ class DownloadsActivity : Activity() {
         root.addView(folderRow)
         emptyLabel = TextView(this).apply {
             text = "No downloads yet. Long-press a link or tap a download link in a page."
-            textSize = 18f; setTextColor(Color.LTGRAY); setPadding(0, kxDp(24), 0, 0)
+            textSize = 18f; setTextColor(Color.LTGRAY); setPadding(0, kxPad(24), 0, 0)
         }
         root.addView(emptyLabel)
         val scroll = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
@@ -146,8 +146,8 @@ class DownloadsActivity : Activity() {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.parseColor("#1E1E22"))
-                setPadding(kxDp(14), kxDp(10), kxDp(14), kxDp(10))
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxDp(10) }
+                setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             }
             card.addView(TextView(this).apply {
                 text = t.fileName; textSize = 19f; setTextColor(Color.WHITE); isSingleLine = true
@@ -155,7 +155,7 @@ class DownloadsActivity : Activity() {
             card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
                 progress = if (t.total > 0) (done * 1000 / t.total).toInt() else 0
-                layoutParams = LinearLayout.LayoutParams(-1, kxDp(14)).apply { topMargin = kxDp(6); bottomMargin = kxDp(6) }
+                layoutParams = LinearLayout.LayoutParams(-1, kxDp(14)).apply { topMargin = kxPad(6); bottomMargin = kxPad(6) }
             })
             val status = when (t.state) {
                 DownloadManager.State.RUNNING -> {
@@ -175,7 +175,7 @@ class DownloadsActivity : Activity() {
                 val toggle = Button(this).apply {
                     textSize = 17f
                     konixBtn(this)
-                    layoutParams = LinearLayout.LayoutParams(0, kxDp(60), 1f).apply { marginEnd = kxDp(8) }
+                    layoutParams = LinearLayout.LayoutParams(0, kxDp(60), 1f).apply { marginEnd = kxPad(8) }
                     text = when (t.state) {
                         DownloadManager.State.RUNNING, DownloadManager.State.QUEUED -> "Pause"
                         else -> "Resume"
@@ -199,12 +199,12 @@ class DownloadsActivity : Activity() {
                 if (f != null) {
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
-                        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxDp(6) }
+                        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(6) }
                     }
                     row.addView(Button(this).apply {
                         text = "Open file"; textSize = 17f
                         konixBtn(this)
-                        layoutParams = LinearLayout.LayoutParams(0, kxDp(60), 1f).apply { marginEnd = kxDp(8) }
+                        layoutParams = LinearLayout.LayoutParams(0, kxDp(60), 1f).apply { marginEnd = kxPad(8) }
                         setOnClickListener { openFile(f) }
                     })
                     // External player for media files (v1.7.1).
