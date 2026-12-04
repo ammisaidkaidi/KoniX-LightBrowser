@@ -214,7 +214,7 @@ class MainActivity : Activity() {
                 // for is what is displayed, independent of button size.
                 scaleType = ImageView.ScaleType.CENTER
                 // v1.8.3: extra breathing room above/below the quick icons.
-                setPadding(kxPad(6), kxPad(16), kxPad(6), kxPad(16))
+                setPadding(kxPad(1), kxPad(3), kxPad(6), kxPad(16))
                 setImageDrawable(Icons.get(this@MainActivity, quickIcons[i], 35))
                 contentDescription = quickLabel(i)
                 setOnClickListener { web.loadUrl(quickUrl(i)) }
@@ -776,7 +776,7 @@ class MainActivity : Activity() {
     private fun threeDotsBitmap(big: Boolean): android.graphics.Bitmap {
         // v1.8.18: the dots scale with density (and the portrait x2
         // factor), matching the handle's dp-based size.
-        val s = (if (big) 2f else 1f) * resources.displayMetrics.density * uiScale(false)
+        val s = (if (big) 2f else 1f) * resources.displayMetrics.density * uiScale(false) * 0.3f
         val bmp = android.graphics.Bitmap.createBitmap((76 * s).toInt(), (24 * s).toInt(), android.graphics.Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(bmp)
         val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -861,8 +861,8 @@ class MainActivity : Activity() {
         // stay above the bars it summons. In portrait it is twice the
         // landscape size (v1.8.15, Achour's request): 192x96 vs 96x48.
         if (::rootLayout.isInitialized) {
-            val bw = kxDp(if (land) 96 else 192)
-            val bh = kxDp(if (land) 48 else 96)
+            val bw = kxDp(if (land) 29 else 58)
+            val bh = kxDp(if (land) 14 else 29)
             semiBtn?.layoutParams = FrameLayout.LayoutParams(bw, bh,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             (semiBtn?.background as? GradientDrawable)?.cornerRadii =
@@ -2251,6 +2251,12 @@ class MainActivity : Activity() {
             ),
             listOf(
                 "Interface size..." to { showUiSize() },
+                "Bluetooth receiving: ${onOffDefault("bt_listen")}" to {
+                    val on = !prefs.getBoolean("bt_listen", true)
+                    prefs.edit().putBoolean("bt_listen", on).apply()
+                    BtListenService.sync(this)
+                    showTools()
+                },
                 "Debug borders: ${onOff("debug_borders")}" to {
                     val on = !prefs.getBoolean("debug_borders", false)
                     prefs.edit().putBoolean("debug_borders", on).apply()
@@ -2327,8 +2333,8 @@ class MainActivity : Activity() {
      *  device keeps its own values. */
     private fun showUiSize() {
         val density = resources.displayMetrics.density
-        var sizePct = (prefs.getFloat("ui_scale", 1f) * 100).toInt()
-        var padPct = (prefs.getFloat("ui_pad_scale", 1f) * 100).toInt()
+        var sizePct = (prefs.getFloat("ui_scale", 0.5f) * 100).toInt()
+        var padPct = (prefs.getFloat("ui_pad_scale", 0.5f) * 100).toInt()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B0B0D"))
@@ -2407,7 +2413,7 @@ class MainActivity : Activity() {
                 recreate()
             }
             .setNeutralButton("Reset") { _, _ ->
-                prefs.edit().putFloat("ui_scale", 1f).putFloat("ui_pad_scale", 1f).apply()
+                prefs.edit().putFloat("ui_scale", 0.5f).putFloat("ui_pad_scale", 0.5f).apply()
                 recreate()
             }
             .setNegativeButton("Cancel", null)
@@ -2687,6 +2693,7 @@ class MainActivity : Activity() {
     }
     override fun onPause() {
         super.onPause()
+        if (BtSync.uiHost === this) BtSync.uiHost = null
         activityResumed = false
         if (::web.isInitialized) {
             web.onPause()
@@ -2701,6 +2708,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        // v1.8.21: the Bluetooth receiver lives in BtListenService
+        // (auto-start, listens with the browser closed). Here we only
+        // register as its dialog host, make sure it is running, and
+        // pick up anything that arrived while the browser was closed.
+        BtSync.uiHost = this
+        try { BtListenService.sync(this) } catch (e: Exception) { }
+        try { BtSync.takePending(this, prefs) } catch (e: Exception) { }
         if (::web.isInitialized) {
             web.onResume()
             try { web.resumeTimers() } catch (e: Exception) { }
@@ -2727,7 +2741,8 @@ class MainActivity : Activity() {
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
         DownloadManager.eventListener = null
-        BtSync.stopServer()
+        // v1.8.21: the listening service owns the BT server now — it
+        // keeps listening after this activity is gone.
         BtSync.onLinkReceived = null
         uiHandler.removeCallbacks(hideRunnable)
         if (::web.isInitialized) web.destroy()
@@ -2752,8 +2767,8 @@ class MainActivity : Activity() {
  */
 fun Context.uiScale(pad: Boolean): Float = try {
     getSharedPreferences("lb_prefs", Context.MODE_PRIVATE)
-        .getFloat(if (pad) "ui_pad_scale" else "ui_scale", 1f)
-} catch (e: Exception) { 1f }
+        .getFloat(if (pad) "ui_pad_scale" else "ui_scale", 0.5f)
+} catch (e: Exception) { 0.5f }
 
 fun Context.kxDp(v: Int): Int =
     (v * resources.displayMetrics.density * uiScale(false)).toInt().coerceAtLeast(0)

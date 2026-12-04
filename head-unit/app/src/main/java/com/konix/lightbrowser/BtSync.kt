@@ -386,7 +386,7 @@ object BtSync {
                 toast(act, "Listening — now send from your other KoniX")
                 while (true) {
                     val s = try { ss.accept() } catch (e: Exception) { break }
-                    if (s != null) handleIncoming(act, prefs, s)
+                    if (s != null) onAccepted(act, prefs, s)
                 }
             } catch (e: Exception) {
                 toast(act, "Could not listen: ${e.message}")
@@ -396,17 +396,85 @@ object BtSync {
         }
     }
 
+    /** The foreground browser, when one is showing (set by
+     *  MainActivity.onResume) — dialogs can only run on it. */
+    @Volatile var uiHost: Activity? = null
+
+    @Volatile private var pendingSocket: BluetoothSocket? = null
+    @Volatile private var pendingInput: DataInputStream? = null
+    @Volatile private var pendingHello: JSONObject? = null
+
+    /** The service-owned accept loop (v1.8.21): BtListenService runs
+     *  this so receiving works with the browser closed — no more
+     *  tapping "Receive" by hand. The manual Receive path above stays
+     *  as a fallback and simply reports "Already listening". */
+    fun startServer(ctx: Context) {
+        if (serverSocket != null) return
+        val adapter = try {
+            (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        } catch (e: Exception) { null } ?: return
+        val prefs = ctx.getSharedPreferences("lb_prefs", Context.MODE_PRIVATE)
+        thread {
+            try {
+                val ss = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+                serverSocket = ss
+                while (true) {
+                    val s = try { ss.accept() } catch (e: Exception) { break }
+                    if (s != null) onAccepted(ctx, prefs, s)
+                }
+            } catch (e: Exception) { }
+            serverSocket = null
+        }
+    }
+
+    /** Accept-loop entry: reads the hello, then hands the live socket
+     *  to the foreground browser, or stashes it and brings the
+     *  browser forward. */
+    private fun onAccepted(ctx: Context, prefs: SharedPreferences, sock: BluetoothSocket) {
+        thread {
+            try {
+                val inp = DataInputStream(sock.inputStream)
+                val hello = JSONObject(String(readFrame(inp), Charsets.UTF_8))
+                if (!hello.has("hello")) { try { sock.close() } catch (e: Exception) { }; return@thread }
+                val host = uiHost
+                if (host != null) {
+                    continueIncoming(host, prefs, sock, inp, hello)
+                } else {
+                    pendingSocket = sock; pendingInput = inp; pendingHello = hello
+                    try {
+                        ctx.startActivity(Intent(ctx, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (e: Exception) {
+                        pendingSocket = null; pendingInput = null; pendingHello = null
+                        try { sock.close() } catch (e2: Exception) { }
+                    }
+                }
+            } catch (e: Exception) {
+                try { sock.close() } catch (e2: Exception) { }
+            }
+        }
+    }
+
+    /** MainActivity.onResume: pick up a transfer that arrived while
+     *  the browser was closed. */
+    fun takePending(act: Activity, prefs: SharedPreferences) {
+        val sock = pendingSocket ?: return
+        val inp = pendingInput ?: return
+        val hello = pendingHello ?: return
+        pendingSocket = null; pendingInput = null; pendingHello = null
+        thread { continueIncoming(act, prefs, sock, inp, hello) }
+    }
+
     fun stopServer() {
         try { serverSocket?.close() } catch (e: Exception) { }
         serverSocket = null
+        try { pendingSocket?.close() } catch (e: Exception) { }
+        pendingSocket = null; pendingInput = null; pendingHello = null
     }
 
-    private fun handleIncoming(act: Activity, prefs: SharedPreferences, sock: BluetoothSocket) {
+    private fun continueIncoming(act: Activity, prefs: SharedPreferences, sock: BluetoothSocket, inp: DataInputStream, hello: JSONObject) {
         try {
-            val inp = DataInputStream(sock.inputStream)
             val out = DataOutputStream(sock.outputStream)
-            val hello = JSONObject(String(readFrame(inp), Charsets.UTF_8))
-            if (!hello.has("hello")) return
             val kind = hello.optString("kind", "cookies")
             val name = hello.optString("name", "Other device")
             val code = hello.optInt("code", 0)
