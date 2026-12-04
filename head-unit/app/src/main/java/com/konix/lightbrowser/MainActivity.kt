@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private var semiBtn: ImageButton? = null
     private var overlayCol: LinearLayout? = null
     private var handleTapRunnable: Runnable? = null
+    private var activityResumed: Boolean = false
     private lateinit var contentRoot: LinearLayout
     private lateinit var barView: LinearLayout
     private lateinit var quickView: LinearLayout
@@ -110,7 +111,9 @@ class MainActivity : Activity() {
         // KoniX Bridge (v1.7.0): instantiate now; it is registered on the
         // WebView per navigation, only for sites with an enabled user script.
         bridge = KoniXBridge(this)
+        setupServiceWorkerBlock()
         DownloadManager.eventListener = { type, task ->
+            if (type == "done") maybeOfferApkInstall(task)
             if (bridgeRegistered) {
                 val detail = JSONObject()
                     .put("name", task.fileName)
@@ -212,6 +215,14 @@ class MainActivity : Activity() {
                 textSize = 20f; setTextColor(Color.WHITE); setPadding(32, 32, 32, 32)
             })
             return
+        }
+        // Autofill (v1.8.16): let the Android Autofill Framework (e.g.
+        // Google Password Manager) see this WebView's forms, so text
+        // boxes, usernames and passwords can be filled and saved by the
+        // system service. The WebView has no password store of its own;
+        // the filling itself is entirely the service's job.
+        if (Build.VERSION.SDK_INT >= 26) {
+            web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES)
         }
         web.apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
@@ -401,6 +412,8 @@ class MainActivity : Activity() {
         }
 
         showCrashIfAny()
+        checkStorageWatch()
+        maybePromptDefaultBrowser()
 
         // --- First load: restored state > incoming link > last session page > home ---
         when {
@@ -455,6 +468,209 @@ class MainActivity : Activity() {
             if (prev != null) prev.uncaughtException(t, e)
             else kotlin.system.exitProcess(1)
         }
+    }
+
+    // ---------- v1.8.16 batch (his picks, built on his word) ----------
+
+    /** APK install prompt (his request): when a download finishes and
+     *  the file is an APK, ask whether to install it. A Toast cannot
+     *  take an answer, so the ask is a dialog. Only while this activity
+     *  is in front — the Downloads screen has its own Open button. */
+    private fun maybeOfferApkInstall(task: DownloadManager.Task) {
+        if (!prefs.getBoolean("ask_apk_install", true)) return
+        val name = task.fileName ?: return
+        if (!name.lowercase().endsWith(".apk")) return
+        val file = task.doneFile ?: return
+        runOnUiThread {
+            if (!activityResumed || isFinishing) return@runOnUiThread
+            if (Build.VERSION.SDK_INT >= 17 && isDestroyed) return@runOnUiThread
+            AlertDialog.Builder(this)
+                .setTitle("Download finished")
+                .setMessage("$name\nInstall this APK now?")
+                .setPositiveButton("Install") { _, _ -> installApkFile(file) }
+                .setNegativeButton("Not now", null)
+                .show()
+        }
+    }
+
+    private fun installApkFile(f: java.io.File) {
+        if (!f.exists()) {
+            Toast.makeText(this, "File not found: ${f.name}", Toast.LENGTH_SHORT).show(); return
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                    .setData(android.net.Uri.parse("package:$packageName"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) { /* some units lack that settings page */ }
+            Toast.makeText(this, "Allow 'install unknown apps' for KoniX first, then install again", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW)
+                .setDataAndType(FilesProvider.uriFor(f), "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not open the installer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Font request test for the web-font block: by file extension or
+     *  by the Accept header the browser sends for font loads. */
+    private fun isFontRequest(r: WebResourceRequest, u: String): Boolean {
+        val p = try { android.net.Uri.parse(u).path ?: "" } catch (e: Exception) { "" }
+        val lp = p.lowercase()
+        if (lp.endsWith(".woff2") || lp.endsWith(".woff") || lp.endsWith(".ttf") ||
+            lp.endsWith(".otf") || lp.endsWith(".eot")) return true
+        val accept = r.requestHeaders?.entries
+            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value ?: ""
+        return accept.contains("font", ignoreCase = true)
+    }
+
+    // ----- default-browser prompt: launch 1 and every 5th launch -----
+    private fun isDefaultBrowser(): Boolean {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                    return rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)
+                }
+            }
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("http://www.example.com"))
+            val resolved = packageManager.resolveActivity(intent,
+                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+            return resolved?.activityInfo?.packageName == packageName
+        } catch (e: Exception) { return true } // cannot tell -> never nag
+    }
+
+    private fun maybePromptDefaultBrowser() {
+        val count = prefs.getInt("launch_count", 0) + 1
+        prefs.edit().putInt("launch_count", count).apply()
+        if (count != 1 && count % 5 != 0) return
+        if (isFinishing || isDefaultBrowser()) return
+        // Never stack over the crash report dialog.
+        try {
+            if (java.io.File(DownloadManager.downloadDir(this), "konix_crash.txt").exists()) return
+        } catch (e: Exception) { }
+        AlertDialog.Builder(this)
+            .setTitle("Default browser")
+            .setMessage("Make KoniX Light Browser your default browser? Links from other apps will open here.")
+            .setPositiveButton("Set as default") { _, _ -> requestDefaultBrowser() }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    private fun requestDefaultBrowser() {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER) &&
+                    !rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(
+                        rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), 4247)
+                    return
+                }
+            }
+            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Open system Settings, Apps, Default apps, Browser app", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ----- per-site lists (storage picks 2 and 3) -----
+    private fun siteList(key: String): MutableList<String> =
+        (prefs.getString(key, "") ?: "").split("\n")
+            .map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+
+    private fun hostMatchesList(host: String?, list: List<String>): Boolean {
+        if (host == null) return false
+        val h = host.lowercase()
+        return list.any { val e = it.lowercase(); h == e || h.endsWith(".$e") }
+    }
+
+    private fun showSiteListManager(title: String, key: String) {
+        val list = siteList(key)
+        val curHost = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
+        val b = AlertDialog.Builder(this).setTitle(title)
+        if (list.isEmpty()) b.setMessage("No sites yet. Use the button below on a site you want in this list.")
+        else b.setItems(list.toTypedArray()) { _, which ->
+            val removed = list[which]
+            list.removeAt(which)
+            prefs.edit().putString(key, list.joinToString("\n")).apply()
+            Toast.makeText(this, "Removed $removed", Toast.LENGTH_SHORT).show()
+        }
+        if (curHost != null && !list.contains(curHost)) {
+            b.setNeutralButton("Add $curHost") { _, _ ->
+                list.add(curHost)
+                prefs.edit().putString(key, list.joinToString("\n")).apply()
+                Toast.makeText(this, "Added $curHost", Toast.LENGTH_SHORT).show()
+            }
+        }
+        b.setNegativeButton("Close", null).show()
+    }
+
+    /** Storage pick 2: at exit, wipe the stored data of the listed
+     *  sites only. Best-effort like the other exit wipes (onDestroy is
+     *  not guaranteed on a process kill). */
+    private fun applyAutoClearSites() {
+        val list = siteList("autoclear_sites")
+        if (list.isEmpty()) return
+        try {
+            WebStorage.getInstance().getOrigins { map ->
+                map?.forEach { (k, _) ->
+                    val origin = k as? String ?: return@forEach
+                    val host = try { android.net.Uri.parse(origin).host } catch (e: Exception) { null }
+                    if (hostMatchesList(host, list)) {
+                        try { WebStorage.getInstance().deleteOrigin(origin) } catch (e: Exception) { }
+                    }
+                }
+            }
+        } catch (e: Exception) { }
+    }
+
+    /** Storage pick 3: service workers of listed sites get empty
+     *  replies to every network load, so they cannot build or refresh
+     *  an offline cache. The worker may still register; it just starves. */
+    private fun setupServiceWorkerBlock() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                android.webkit.ServiceWorkerController.getInstance().setServiceWorkerClient(
+                    object : android.webkit.ServiceWorkerClient() {
+                        override fun shouldInterceptRequest(request: WebResourceRequest?): WebResourceResponse? {
+                            val host = request?.url?.host ?: return null
+                            return if (hostMatchesList(host, siteList("nosw_sites"))) {
+                                WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                            } else null
+                        }
+                    })
+            }
+        } catch (e: Exception) { /* some WebView providers lack SW support */ }
+    }
+
+    /** Storage pick 4: warn once at startup when any single site holds
+     *  more than 50 MB of stored data; the Site data screen flags the
+     *  same sites as LARGE with one-tap clear. */
+    private fun checkStorageWatch() {
+        try {
+            WebStorage.getInstance().getOrigins { map ->
+                var worst: String? = null; var worstUsage = 0L; var count = 0
+                map?.forEach { (k, v) ->
+                    val origin = k as? String ?: return@forEach
+                    val o = v as? WebStorage.Origin ?: return@forEach
+                    val usage = try { o.usage } catch (e: Exception) { 0L }
+                    if (usage >= 50L * 1024 * 1024) {
+                        count++
+                        if (usage > worstUsage) { worstUsage = usage; worst = origin }
+                    }
+                }
+                if (count > 0) runOnUiThread {
+                    Toast.makeText(this@MainActivity,
+                        "Storage warning: $count site(s) over 50 MB (biggest: $worst, ${fmtSize(worstUsage)}). See Site data & cache.",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+        } catch (e: Exception) { }
     }
 
     private fun showCrashIfAny() {
@@ -729,6 +945,13 @@ class MainActivity : Activity() {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 KxPlugins.intercept(this, prefs, r)?.let { return it }
+                // Web-font block (v1.8.16, his speed pick 3): font files
+                // are heavy and hold up text rendering. With the toggle
+                // on, font requests get an empty reply and the page
+                // falls back to the system fonts.
+                if (prefs.getBoolean("block_fonts", false) && isFontRequest(r, u)) {
+                    return WebResourceResponse("application/octet-stream", null, ByteArrayInputStream(ByteArray(0)))
+                }
                 // Image queue (v1.8.9, plug-in module): at most 4
                 // image downloads at a time; the rest wait their turn
                 // instead of slamming the unit all at once. Hardened in
@@ -998,7 +1221,9 @@ class MainActivity : Activity() {
                         return@runOnUiThread
                     }
                     val labels = entries.map { (origin, o) ->
-                        "$origin — ${fmtSize(try { o.usage } catch (e: Exception) { 0L })}"
+                        val usage = try { o.usage } catch (e: Exception) { 0L }
+                        "$origin — ${fmtSize(usage)}" +
+                            if (usage >= 50L * 1024 * 1024) " — LARGE (over 50 MB)" else ""
                     }
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Site storage — total cache ${fmtSize(totalCacheBytes())}")
@@ -1318,6 +1543,9 @@ class MainActivity : Activity() {
         try {
             closePopup()
             val popup = WebView(this)
+            if (Build.VERSION.SDK_INT >= 26) {
+                popup.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES)
+            }
             popup.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -1977,7 +2205,19 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Image queue " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
-                "Image queue size..." to { showImgqSize() }
+                "Image queue size..." to { showImgqSize() },
+                "Ask to install APK downloads: ${onOffDefault("ask_apk_install")}" to {
+                    val on = !prefs.getBoolean("ask_apk_install", true)
+                    prefs.edit().putBoolean("ask_apk_install", on).apply()
+                    Toast.makeText(this, "APK install prompt " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
+                "Block web fonts: ${onOff("block_fonts")}" to {
+                    val on = !prefs.getBoolean("block_fonts", false)
+                    prefs.edit().putBoolean("block_fonts", on).apply()
+                    Toast.makeText(this, "Web fonts " + if (on) "blocked" else "allowed", Toast.LENGTH_SHORT).show()
+                    showTools()
+                }
             ),
             listOf(
                 "Search engine..." to { showSearchEngines() },
@@ -1990,6 +2230,8 @@ class MainActivity : Activity() {
                 }
             ),
             listOf(
+                "Auto-clear sites..." to { showSiteListManager("Auto-clear sites (data wiped at exit)", "autoclear_sites") },
+                "No service worker sites..." to { showSiteListManager("Sites that may not use a service worker", "nosw_sites") },
                 "Export backup" to { exportBackup() },
                 "Import backup" to { importBackupPicker() }
             )
@@ -2269,15 +2511,25 @@ class MainActivity : Activity() {
     }
     override fun onPause() {
         super.onPause()
+        activityResumed = false
         if (::web.isInitialized) {
             web.onPause()
+            // v1.8.16 (his speed pick 4): freeze the page's timers too,
+            // so a hidden page stops eating CPU (e.g. while Android
+            // Auto is in front on the same unit).
+            try { web.pauseTimers() } catch (e: Exception) { }
+            try { popupWeb?.onPause(); popupWeb?.pauseTimers() } catch (e: Exception) { }
             if (bridgeRegistered) bridge.fireEvent("pause", null)
         }
     }
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         if (::web.isInitialized) {
-            web.onResume(); applyDarkMode(); applyBrightness()
+            web.onResume()
+            try { web.resumeTimers() } catch (e: Exception) { }
+            try { popupWeb?.onResume(); popupWeb?.resumeTimers() } catch (e: Exception) { }
+            applyDarkMode(); applyBrightness()
             if (bridgeRegistered) bridge.fireEvent("resume", bridge.statusDetail())
             // Run-now from the script manager (v1.7.2): execute once, here.
             val rn = prefs.getString("runnow_b64", null)
@@ -2294,6 +2546,7 @@ class MainActivity : Activity() {
         }
     }
     override fun onDestroy() {
+        applyAutoClearSites()
         if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").apply()
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
