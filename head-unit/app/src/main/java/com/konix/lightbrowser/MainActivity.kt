@@ -207,14 +207,14 @@ class MainActivity : Activity() {
         val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(kxPad(8),0,kxPad(8),kxPad(8)) }
         for (i in quickDefaults.indices) {
             val b = ImageButton(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxPad(6) }
+                layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginEnd = kxPad(6) }
                 setBackgroundColor(Color.TRANSPARENT)
                 // v1.8.2: quick icons at exactly 35dp (Achour's spec) —
                 // a 35dp bitmap at natural size (CENTER), so what he asked
                 // for is what is displayed, independent of button size.
                 scaleType = ImageView.ScaleType.CENTER
                 // v1.8.3: extra breathing room above/below the quick icons.
-                setPadding(kxPad(1), kxPad(3), kxPad(6), kxPad(16))
+                setPadding(kxPad(1), kxPad(5), kxPad(6), kxPad(5))
                 setImageDrawable(Icons.get(this@MainActivity, quickIcons[i], 35))
                 contentDescription = quickLabel(i)
                 setOnClickListener { web.loadUrl(quickUrl(i)) }
@@ -776,7 +776,7 @@ class MainActivity : Activity() {
     private fun threeDotsBitmap(big: Boolean): android.graphics.Bitmap {
         // v1.8.18: the dots scale with density (and the portrait x2
         // factor), matching the handle's dp-based size.
-        val s = (if (big) 2f else 1f) * resources.displayMetrics.density * uiScale(false) * 0.3f
+        val s = (if (big) 2f else 1f) * resources.displayMetrics.density * uiScale(false) * 0.6f
         val bmp = android.graphics.Bitmap.createBitmap((76 * s).toInt(), (24 * s).toInt(), android.graphics.Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(bmp)
         val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -837,7 +837,7 @@ class MainActivity : Activity() {
             quickView.setPadding(kxPad(8), 0, kxPad(8), kxPad(8))
             quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
             for (b in quickBtns) {
-                b.layoutParams = LinearLayout.LayoutParams(0, kxDp(104), 1f).apply { marginEnd = kxPad(6) }
+                b.layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginEnd = kxPad(6) }
             }
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
@@ -861,8 +861,8 @@ class MainActivity : Activity() {
         // stay above the bars it summons. In portrait it is twice the
         // landscape size (v1.8.15, Achour's request): 192x96 vs 96x48.
         if (::rootLayout.isInitialized) {
-            val bw = kxDp(if (land) 29 else 58)
-            val bh = kxDp(if (land) 14 else 29)
+            val bw = kxDp(if (land) 58 else 115)
+            val bh = kxDp(if (land) 29 else 58)
             semiBtn?.layoutParams = FrameLayout.LayoutParams(bw, bh,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             (semiBtn?.background as? GradientDrawable)?.cornerRadii =
@@ -2381,7 +2381,7 @@ class MainActivity : Activity() {
             pGo.layoutParams = LinearLayout.LayoutParams(sz(64), sz(64))
             pGo.setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.ARROW, (22 * sf).toInt().coerceAtLeast(8), raw = true))
             pQuickBtns.forEachIndexed { i, b ->
-                b.layoutParams = LinearLayout.LayoutParams(0, sz(104), 1f).apply { marginEnd = pd(6) }
+                b.layoutParams = LinearLayout.LayoutParams(0, sz(64), 1f).apply { marginEnd = pd(6) }
                 b.setPadding(pd(6), pd(16), pd(6), pd(16))
                 b.setImageDrawable(Icons.get(this@MainActivity, pKinds[i], (35 * sf).toInt().coerceAtLeast(8), raw = true))
             }
