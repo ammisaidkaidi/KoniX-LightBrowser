@@ -1441,6 +1441,42 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
+    /** Navigate (v1.8.27, from the Maps URLs documentation Achour
+     *  supplied): the official Directions URL with NO origin, so Maps
+     *  starts from the browser's current location source — device,
+     *  Bluetooth stream, or simulator. */
+    private fun showNavigate() {
+        val field = EditText(this).apply {
+            hint = "Destination (city, address, place)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            setBackgroundColor(Color.parseColor("#26262B"))
+            setPadding(kxPad(20), kxPad(14), kxPad(20), kxPad(14))
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+            addView(field)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Navigate to")
+            .setView(box)
+            .setPositiveButton("Navigate") { _, _ ->
+                val dest = field.text?.toString()?.trim().orEmpty()
+                if (dest.isNotEmpty()) {
+                    val url = "https://www.google.com/maps/dir/?api=1&destination=" +
+                        java.net.URLEncoder.encode(dest, "UTF-8") +
+                        "&travelmode=driving&dir_action=navigate"
+                    if (::web.isInitialized) web.loadUrl(url)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+        field.requestFocus()
+    }
+
     private fun showMenu() {
         val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
         val adOff = host != null && prefs.getBoolean("adblock_off_$host", false)
@@ -1470,6 +1506,7 @@ class MainActivity : Activity() {
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
                 },
+                "Navigate to..." to { showNavigate() },
                 "Send link via Bluetooth" to {
                     BtSync.sendLink(this, prefs, web.url, web.title)
                 },
