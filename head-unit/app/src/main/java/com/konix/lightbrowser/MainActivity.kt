@@ -152,6 +152,17 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) { }
         }
+        LocHub.onWatchError = { code ->
+            try {
+                web.post {
+                    try {
+                        web.evaluateJavascript(
+                            "window.__kxLocError && window.__kxLocError(" + code + ")",
+                            null)
+                    } catch (e: Exception) { }
+                }
+            } catch (e: Exception) { }
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         if (Build.VERSION.SDK_INT >= 33) {
             try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 77) } catch (e: Exception) {}
@@ -2310,6 +2321,7 @@ class MainActivity : Activity() {
                     val next = ids[if (idx < 0) 0 else (idx + 1) % ids.size]
                     prefs.edit().putString("loc_source", next).apply()
                     LocHub.activeSource = next
+                    LocHub.syncProviderState(this@MainActivity)
                     applyLocBridge()
                     if (::web.isInitialized) try { web.reload() } catch (e: Exception) { }
                     showTools()
@@ -2779,6 +2791,7 @@ class MainActivity : Activity() {
         try { BtListenService.sync(this) } catch (e: Exception) { }
         try { BtSync.takePending(this, prefs) } catch (e: Exception) { }
         applyLocBridge()
+        LocHub.syncProviderState(this)
         if (::web.isInitialized) {
             web.onResume()
             try { web.resumeTimers() } catch (e: Exception) { }

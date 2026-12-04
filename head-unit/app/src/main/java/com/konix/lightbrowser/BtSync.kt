@@ -608,6 +608,7 @@ object BtSync {
             if (!accepted.get()) return
             if (kind == "loc") {
                 LocHub.init(act)
+                try {
                 while (true) {
                     val pkt = JSONObject(String(readFrame(inp), Charsets.UTF_8))
                     val fo = pkt.optJSONObject("fix") ?: continue
@@ -618,6 +619,9 @@ object BtSync {
                         prefs.edit().putString("bt_fix", f.toJson().toString())
                             .putLong("bt_fix_at", System.currentTimeMillis()).apply()
                     } catch (e: Exception) { }
+                }
+                } finally {
+                    LocHub.bt()?.onStreamEnd()
                 }
             }
             val packet = JSONObject(String(readFrame(inp), Charsets.UTF_8))

@@ -54,6 +54,9 @@ object LocHub {
     /** Set by MainActivity: fired when the ACTIVE source gets a fix
      *  and a page watch is registered. */
     @Volatile var onWatchFix: ((LocFix) -> Unit)? = null
+    /** Set by MainActivity: fired when the active streamed source
+     *  dies, so page watches can be errored + migrated to native. */
+    @Volatile var onWatchError: ((Int) -> Unit)? = null
     @Volatile private var initialized = false
 
     @Synchronized
@@ -63,6 +66,7 @@ object LocHub {
         val prefs = ctx.getSharedPreferences("lb_prefs", Context.MODE_PRIVATE)
         register(DeviceLocProvider())
         register(BtLocProvider(prefs))
+        register(SimLocProvider())
         activeSource = prefs.getString("loc_source", "device") ?: "device"
         if (!providers.containsKey(activeSource)) activeSource = "device"
     }
@@ -79,7 +83,17 @@ object LocHub {
     fun sourceLabel(prefs: SharedPreferences): String = when (source(prefs)) {
         "device" -> "Device"
         "bluetooth" -> "Bluetooth"
+        "simulator" -> "Simulator"
         else -> source(prefs)
+    }
+
+    fun sim(): SimLocProvider? = providers["simulator"] as? SimLocProvider
+
+    /** The simulator ticks only while it is the active source. */
+    fun syncProviderState(ctx: Context) {
+        try {
+            if (activeSource == "simulator") sim()?.start(ctx) else sim()?.stop()
+        } catch (e: Exception) { }
     }
 
     /** The fix the WebView should report right now, or null. For the
@@ -112,39 +126,66 @@ object LocHub {
   var origWatch = geo.watchPosition.bind(geo);
   var origClear = geo.clearWatch.bind(geo);
   var watches = {}; var nativeWatches = {}; var nextId = 1;
+  // Permissions API (paper section 3): sites such as Maps query the
+  // geolocation permission state BEFORE asking. If it never resolves
+  // to granted, the site waits forever — so in Bluetooth/simulator
+  // mode we answer it ourselves.
+  try {
+    if (navigator.permissions && navigator.permissions.query) {
+      var origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = function(desc){
+        if (desc && desc.name === 'geolocation') {
+          return Promise.resolve({ state: 'granted', name: 'geolocation',
+            onchange: null,
+            addEventListener: function(){}, removeEventListener: function(){},
+            dispatchEvent: function(){ return false; } });
+        }
+        return origQuery(desc);
+      };
+    }
+  } catch(e){}
   function toPos(f){
     return { coords: { latitude: f.lat, longitude: f.lon, accuracy: f.acc,
       altitude: f.alt ? f.alt : null, altitudeAccuracy: null,
-      heading: (f.speed > 0) ? f.bearing : null,
-      speed: f.speed ? f.speed : null }, timestamp: f.time };
+      heading: f.bearing, speed: f.speed }, timestamp: f.time };
   }
-  function freshFix(){
+  function freshFix(opt){
     try { var s = window.KxLoc.getFix(); if (!s) return null;
-      return JSON.parse(s); } catch(e){ return null; }
+      var f = JSON.parse(s); if (!f) return null;
+      // Respect maximumAge when the site sets one (paper section 1);
+      // 0 means "always fresh" — the 2s stream is fresh by design.
+      if (opt && opt.maximumAge && opt.maximumAge > 0) {
+        if (Date.now() - f.time > opt.maximumAge) return null;
+      }
+      return f;
+    } catch(e){ return null; }
   }
   geo.getCurrentPosition = function(ok, err, opt){
-    var f = freshFix();
+    var f = freshFix(opt);
     if (f) { if (ok) setTimeout(function(){ ok(toPos(f)); }, 0); }
     else origGet(ok, err, opt);
   };
   geo.watchPosition = function(ok, err, opt){
     var id = nextId++;
-    var w = { ok: ok, err: err, nativeId: null, bt: false };
+    var w = { ok: ok, err: err, opt: opt, nativeId: null, bt: false };
     watches[id] = w;
     // Always register with the bridge: if the stream starts after
     // the page asked, the first fix migrates this watch over.
     try { window.KxLoc.watch(true); } catch(e){}
-    var f = freshFix();
+    var f = freshFix(opt);
     if (f) {
       w.bt = true;
       if (ok) setTimeout(function(){ ok(toPos(f)); }, 0);
     } else {
-      w.nativeId = origWatch(
-        function(p){ if (!w.bt && ok) ok(p); },
-        function(e){ if (!w.bt && err) err(e); }, opt);
+      startNative(w);
     }
     return id;
   };
+  function startNative(w){
+    w.nativeId = origWatch(
+      function(p){ if (!w.bt && w.ok) w.ok(p); },
+      function(e){ if (!w.bt && w.err) w.err(e); }, w.opt);
+  }
   geo.clearWatch = function(id){
     var w = watches[id];
     if (w) {
@@ -164,6 +205,19 @@ object LocHub {
         if (w.nativeId !== null && w.nativeId !== undefined) { try { origClear(w.nativeId); } catch(e){} w.nativeId = null; }
       }
       try { if (w.ok) w.ok(p); } catch(e){}
+    }
+  };
+  // Stream/source died (native side fires this): BT watches get the
+  // spec error and migrate back to native geolocation.
+  window.__kxLocError = function(code){
+    for (var id in watches) {
+      var w = watches[id];
+      if (w.bt) {
+        w.bt = false;
+        try { if (w.err) w.err({ code: code, message: 'streamed location unavailable',
+          PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); } catch(e){}
+        try { startNative(w); } catch(e){}
+      }
     }
   };
 })();
@@ -263,6 +317,74 @@ class BtLocProvider(private val prefs: SharedPreferences) : LocProvider {
         LocHub.publish(f)
     }
 
+    /** The stream socket closed: if Bluetooth is the active source,
+     *  page watches must hear about it (spec error + fall back). */
+    fun onStreamEnd() {
+        if (LocHub.activeSource == "bluetooth" && LocHub.watchActive) {
+            try { LocHub.onWatchError?.invoke(2) } catch (e: Exception) { }
+        }
+    }
+
     override fun start(ctx: Context) { /* the stream is driven by BtSync */ }
     override fun stop() { }
+}
+
+/** Location simulator (v1.8.25, Achour's debugging tool): while it is
+ *  the active source it moves the position every 2 seconds by
+ *  alternating 5 m / 10 m steps on a slowly rotating heading, so the
+ *  whole injection chain (shim, bridge, Maps) can be exercised on one
+ *  device with no GPS and no second device. It starts from the last
+ *  Bluetooth fix when one exists, else from Algiers. */
+class SimLocProvider : LocProvider {
+    override val id: String = "simulator"
+    @Volatile private var fix: LocFix? = null
+    @Volatile private var running = false
+    private var thread: Thread? = null
+    private var headingDeg = 0.0
+    private var bigStep = false
+
+    override fun latest(): LocFix? = fix
+
+    override fun start(ctx: Context) {
+        if (running) return
+        running = true
+        var base: LocFix? = null
+        try {
+            val raw = ctx.getSharedPreferences("lb_prefs", Context.MODE_PRIVATE)
+                .getString("bt_fix", null)
+            if (raw != null) base = LocFix.fromJson(JSONObject(raw), id)
+        } catch (e: Exception) { }
+        if (base == null) base = LocFix(36.7538, 3.0588, 10f, 0f, 0f, 0.0,
+            System.currentTimeMillis(), id)
+        val startFix = base.copy(provider = id, acc = 8f,
+            time = System.currentTimeMillis())
+        fix = startFix
+        LocHub.publish(startFix)
+        thread = Thread {
+            while (running) {
+                try { Thread.sleep(2000) } catch (e: Exception) { break }
+                if (!running) break
+                bigStep = !bigStep
+                val step = if (bigStep) 10.0 else 5.0
+                headingDeg = (headingDeg + 20.0) % 360.0
+                val cur = fix ?: break
+                val rad = Math.toRadians(headingDeg)
+                val dLat = step * Math.cos(rad) / 111320.0
+                val dLon = step * Math.sin(rad) /
+                    (111320.0 * Math.cos(Math.toRadians(cur.lat)))
+                val nf = LocFix(cur.lat + dLat, cur.lon + dLon, 8f,
+                    (step / 2.0).toFloat(), headingDeg.toFloat(), cur.alt,
+                    System.currentTimeMillis(), id)
+                fix = nf
+                LocHub.publish(nf)
+            }
+        }
+        thread?.start()
+    }
+
+    override fun stop() {
+        running = false
+        try { thread?.interrupt() } catch (e: Exception) { }
+        thread = null
+    }
 }
