@@ -238,7 +238,6 @@ class MainActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(v, url, favicon)
-                    ImageQueue.pageStarted()
                     // Cache the UA on the UI thread for the image queue
                     // (v1.8.10) — the intercept thread must not touch
                     // WebView settings.
@@ -253,7 +252,6 @@ class MainActivity : Activity() {
                 }
                 override fun onPageFinished(v: WebView?, url: String?) {
                     super.onPageFinished(v, url)
-                    ImageQueue.pageFinished()
                     if (url != null) {
                         updateBridgeFor(url)
                         updateUrlDisplay(url)
@@ -1311,7 +1309,6 @@ class MainActivity : Activity() {
                 // Scripts + bridge inside popups too (v1.7.4).
                 override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(v, url, favicon)
-                    ImageQueue.pageStarted()
                     if (url != null) {
                         updatePopupBridgeFor(url)
                         if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
@@ -1320,7 +1317,6 @@ class MainActivity : Activity() {
                 }
                 override fun onPageFinished(v: WebView?, url: String?) {
                     super.onPageFinished(v, url)
-                    ImageQueue.pageFinished()
                     if (url != null) {
                         updatePopupBridgeFor(url)
                         if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }

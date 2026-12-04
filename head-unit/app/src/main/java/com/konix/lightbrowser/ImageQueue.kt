@@ -28,7 +28,6 @@ object ImageQueue {
 
     const val DEFAULT_LIMIT = 4
     private const val ACQUIRE_TIMEOUT_S = 30L
-    private const val PAUSE_CAP_MS = 8000L
 
     @Volatile private var gate = Semaphore(DEFAULT_LIMIT, true)
 
@@ -45,34 +44,8 @@ object ImageQueue {
         }
     }
 
-    // Priority pause (v1.8.12, Achour's spec): while a page's HTML /
-    // CSS / JS are still downloading, images wait. The WebView gives
-    // no per-file completion events for resources it fetches itself,
-    // so the signal is the page lifecycle itself — onPageStarted /
-    // onPageFinished, which is the browser's own "the page and its
-    // critical resources are done" marker. A hard cap releases the
-    // images anyway if a page never finishes.
-    private val pauseLock = Object()
-    private val loadingPages = java.util.concurrent.atomic.AtomicInteger(0)
-
-    fun pageStarted() { loadingPages.incrementAndGet() }
-
-    fun pageFinished() {
-        loadingPages.updateAndGet { if (it > 0) it - 1 else 0 }
-        synchronized(pauseLock) { pauseLock.notifyAll() }
-    }
-
-    private fun awaitPageIdle() {
-        if (loadingPages.get() <= 0) return
-        val deadline = System.currentTimeMillis() + PAUSE_CAP_MS
-        synchronized(pauseLock) {
-            while (loadingPages.get() > 0) {
-                val left = deadline - System.currentTimeMillis()
-                if (left <= 0) break
-                try { pauseLock.wait(left) } catch (e: InterruptedException) { break }
-            }
-        }
-    }
+    // (The v1.8.12 priority pause — holding images while a page loads —
+    // was removed in v1.8.13 at Achour's request.)
 
     // Live counters (v1.8.11) so the user can SEE the queue working:
     // shown in the Tools menu item label.
@@ -111,7 +84,6 @@ object ImageQueue {
         var stream: FilterInputStream? = null
         val g = gate // the gate this download starts with (see setLimit)
         return try {
-            awaitPageIdle()
             waitingCount.incrementAndGet()
             try {
                 acquired = g.tryAcquire(ACQUIRE_TIMEOUT_S, TimeUnit.SECONDS)
