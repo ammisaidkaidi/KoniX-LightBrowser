@@ -375,6 +375,94 @@ object BtSync {
         pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "link", packet) }
     }
 
+    // ---------------- location stream (v1.8.23) ----------------
+
+    private const val REQ_LOC = 4251
+
+    @Volatile private var locSocket: BluetoothSocket? = null
+    @Volatile private var locOut: DataOutputStream? = null
+    @Volatile var locSharing: Boolean = false
+        private set
+
+    /** Start streaming this device's GPS to the other KoniX. The
+     *  device pick is remembered (pref loc_peer), so later starts are
+     *  one tap. Fixes come from LocHub's DeviceLocProvider — the hub
+     *  is the extensible core; this stream is just one transport. */
+    fun startLocShare(act: Activity, prefs: SharedPreferences) {
+        LocHub.init(act)
+        if (locSharing) { toast(act, "Already sharing location"); return }
+        if (act.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            try {
+                act.requestPermissions(
+                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION), REQ_LOC)
+            } catch (e: Exception) { }
+            toast(act, "Grant the location permission, then tap Share again")
+            return
+        }
+        val adapter = gate(act) ?: return
+        val peer = prefs.getString("loc_peer", null)
+        val bonded = try { adapter.bondedDevices?.toList() ?: emptyList() }
+            catch (e: Exception) { emptyList() }
+        val known = bonded.firstOrNull { it.address == peer }
+        if (known != null) connectLoc(act, prefs, adapter, known)
+        else pickDevice(act, adapter) { dev ->
+            prefs.edit().putString("loc_peer", dev.address).apply()
+            connectLoc(act, prefs, adapter, dev)
+        }
+    }
+
+    private fun connectLoc(act: Activity, prefs: SharedPreferences, adapter: BluetoothAdapter, device: BluetoothDevice) {
+        thread {
+            try {
+                try { adapter.cancelDiscovery() } catch (e: Exception) { }
+                val sock = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                sock.connect()
+                val out = DataOutputStream(sock.outputStream)
+                val inp = DataInputStream(sock.inputStream)
+                val code = (1000..9999).random()
+                val hello = JSONObject().put("hello", 1).put("kind", "loc")
+                    .put("name", localName(adapter)).put("code", code)
+                writeFrame(out, hello.toString().toByteArray(Charsets.UTF_8))
+                val resp = JSONObject(String(readFrame(inp), Charsets.UTF_8))
+                if (!resp.optBoolean("accept", false)) {
+                    try { sock.close() } catch (e: Exception) { }
+                    toast(act, "The other device declined location sharing")
+                    return@thread
+                }
+                locSocket = sock; locOut = out; locSharing = true
+                prefs.edit().putBoolean("loc_share", true).apply()
+                val dev = LocHub.device()
+                dev?.onProduce = { f -> writeLocFix(f) }
+                dev?.start(act)
+                toast(act, "Sharing location with ${deviceName(device)}")
+            } catch (e: Exception) {
+                toast(act, "Location sharing failed: ${e.message}")
+                stopLocShare(prefs)
+            }
+        }
+    }
+
+    private fun writeLocFix(f: LocFix) {
+        val out = locOut ?: return
+        try {
+            val bytes = JSONObject().put("fix", f.toJson()).toString().toByteArray(Charsets.UTF_8)
+            synchronized(out) { writeFrame(out, bytes) }
+        } catch (e: Exception) {
+            try { locSocket?.close() } catch (e2: Exception) { }
+            locSocket = null; locOut = null; locSharing = false
+        }
+    }
+
+    fun stopLocShare(prefs: SharedPreferences) {
+        locSharing = false
+        try { LocHub.device()?.onProduce = null } catch (e: Exception) { }
+        try { LocHub.device()?.stop() } catch (e: Exception) { }
+        try { locSocket?.close() } catch (e: Exception) { }
+        locSocket = null; locOut = null
+        prefs.edit().putBoolean("loc_share", false).apply()
+    }
+
     // ---------------- receive flow ----------------
 
     private fun startServer(act: Activity, prefs: SharedPreferences, adapter: BluetoothAdapter) {
@@ -484,7 +572,12 @@ object BtSync {
             act.runOnUiThread {
                 try {
                     val b = AlertDialog.Builder(act)
-                    if (kind == "link") {
+                    if (kind == "loc") {
+                        b.setTitle("Receive location stream?")
+                            .setMessage("$name wants to stream its live location to this device.\n\nCode: $code\n\n" +
+                                "Accept only if the same code shows on the sending device.\n\n" +
+                                "While it streams, this browser can use that location (Tools > Location source: Bluetooth).")
+                    } else if (kind == "link") {
                         b.setTitle("Open link from $name?")
                             .setMessage("${hello.optString("title")}\n\nAccept to open this link here.\n\nCode: $code\n\n" +
                                 "Accept only if the same code shows on the sending device.")
@@ -503,6 +596,19 @@ object BtSync {
             latch.await(60, TimeUnit.SECONDS)
             writeFrame(out, JSONObject().put("accept", accepted.get()).toString().toByteArray(Charsets.UTF_8))
             if (!accepted.get()) return
+            if (kind == "loc") {
+                LocHub.init(act)
+                while (true) {
+                    val pkt = JSONObject(String(readFrame(inp), Charsets.UTF_8))
+                    val fo = pkt.optJSONObject("fix") ?: continue
+                    val f = LocFix.fromJson(fo, "bluetooth") ?: continue
+                    LocHub.bt()?.onStreamFix(f)
+                    try {
+                        prefs.edit().putString("bt_fix", f.toJson().toString())
+                            .putLong("bt_fix_at", System.currentTimeMillis()).apply()
+                    } catch (e: Exception) { }
+                }
+            }
             val packet = JSONObject(String(readFrame(inp), Charsets.UTF_8))
             if (kind == "link") {
                 val url = packet.optString("link")

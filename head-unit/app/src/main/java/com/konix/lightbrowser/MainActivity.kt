@@ -136,6 +136,22 @@ class MainActivity : Activity() {
                 if (::web.isInitialized) try { web.loadUrl(pending) } catch (e: Exception) { }
             }, 800)
         }
+        // Location hub (v1.8.23): providers register here (device,
+        // bluetooth; future live APIs slot into LocHub). Watch events
+        // reach the page only when a watch is active and a new fix
+        // lands on the ACTIVE source — the pull design Achour chose.
+        LocHub.init(this)
+        LocHub.onWatchFix = { f ->
+            try {
+                web.post {
+                    try {
+                        web.evaluateJavascript(
+                            "window.__kxLocEvent && window.__kxLocEvent(" + f.toJson().toString() + ")",
+                            null)
+                    } catch (e: Exception) { }
+                }
+            } catch (e: Exception) { }
+        }
         CookieManager.getInstance().setAcceptCookie(true)
         if (Build.VERSION.SDK_INT >= 33) {
             try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 77) } catch (e: Exception) {}
@@ -276,6 +292,7 @@ class MainActivity : Activity() {
                         // Shim early too (v1.7.3) so "start" scripts can use
                         // the kx.* promise API, not just raw window.KoniX.
                         if (bridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
+                        if (locBridgeOn) { try { v?.evaluateJavascript(LocHub.SHIM_JS, null) } catch (e: Exception) { } }
                         runEarlyScripts(web, url)
                     }
                 }
@@ -748,6 +765,25 @@ class MainActivity : Activity() {
 
     /** Three white dots for the half-circle handle, drawn as a bitmap
      *  (the head unit's font cannot be trusted with bullet glyphs). */
+    // ---------- location bridge (v1.8.23) ----------
+    private var locBridgeOn = false
+    private val kxLoc = KxLocBridge()
+
+    /** The KxLoc pull bridge exists only while a non-device location
+     *  source is active; with the device source the WebView's native
+     *  geolocation works untouched and no shim is injected. */
+    private fun applyLocBridge() {
+        if (!::web.isInitialized) return
+        val want = LocHub.source(prefs) != "device"
+        if (want && !locBridgeOn) {
+            try { web.addJavascriptInterface(kxLoc, "KxLoc") } catch (e: Exception) { }
+            locBridgeOn = true
+        } else if (!want && locBridgeOn) {
+            try { web.removeJavascriptInterface("KxLoc") } catch (e: Exception) { }
+            locBridgeOn = false
+        }
+    }
+
     /** Debug borders (v1.8.20, Achour's inspection tool): coloured
      *  outlines showing each view's real box — PADDING lives inside the
      *  border, MARGINS are the gaps between borders. Bars are outlined
@@ -2251,6 +2287,21 @@ class MainActivity : Activity() {
             ),
             listOf(
                 "Interface size..." to { showUiSize() },
+                "Share my location: ${onOff("loc_share")}" to {
+                    if (prefs.getBoolean("loc_share", false)) BtSync.stopLocShare(prefs)
+                    else BtSync.startLocShare(this, prefs)
+                    showTools()
+                },
+                "Location source: ${LocHub.sourceLabel(prefs)}" to {
+                    val ids = LocHub.ids()
+                    val idx = ids.indexOf(LocHub.source(prefs))
+                    val next = ids[if (idx < 0) 0 else (idx + 1) % ids.size]
+                    prefs.edit().putString("loc_source", next).apply()
+                    LocHub.activeSource = next
+                    applyLocBridge()
+                    if (::web.isInitialized) try { web.reload() } catch (e: Exception) { }
+                    showTools()
+                },
                 "Bluetooth receiving: ${onOffDefault("bt_listen")}" to {
                     val on = !prefs.getBoolean("bt_listen", true)
                     prefs.edit().putBoolean("bt_listen", on).apply()
@@ -2715,6 +2766,7 @@ class MainActivity : Activity() {
         BtSync.uiHost = this
         try { BtListenService.sync(this) } catch (e: Exception) { }
         try { BtSync.takePending(this, prefs) } catch (e: Exception) { }
+        applyLocBridge()
         if (::web.isInitialized) {
             web.onResume()
             try { web.resumeTimers() } catch (e: Exception) { }
