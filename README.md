@@ -6,8 +6,8 @@ By Achour Brahim.
 
 ## Downloads (permanent links — the file name always keeps `.apk`)
 
-- **Head unit — v1.8.10:**
-  https://github.com/ammisaidkaidi/KoniX-LightBrowser/releases/download/v1.8.10/KoniX_LightBrowser.apk
+- **Head unit — v1.8.11:**
+  https://github.com/ammisaidkaidi/KoniX-LightBrowser/releases/download/v1.8.11/KoniX_LightBrowser.apk
 - **Phone (Honor X9b, Android 15) — v1.8.7-android15:**
   https://github.com/ammisaidkaidi/KoniX-LightBrowser/releases/download/v1.8.7-android15/KoniX_LightBrowser_Android15.apk
 

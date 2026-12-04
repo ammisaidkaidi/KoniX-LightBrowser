@@ -1919,7 +1919,7 @@ class MainActivity : Activity() {
                     web.settings.mediaPlaybackRequiresUserGesture = on
                     showTools()
                 },
-                "Image queue (max 4 at a time): ${onOffDefault("imgq_on")}" to {
+                "Image queue (max 4 at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
                     val on = !prefs.getBoolean("imgq_on", true)
                     prefs.edit().putBoolean("imgq_on", on).apply()
                     Toast.makeText(this, "Image queue " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()

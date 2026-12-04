@@ -31,6 +31,17 @@ object ImageQueue {
 
     private val gate = Semaphore(LIMIT, true)
 
+    // Live counters (v1.8.11) so the user can SEE the queue working:
+    // shown in the Tools menu item label.
+    private val servedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val waitingCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val peakCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun status(): String =
+        "${servedCount.get()} served · ${activeCount.get()} active · " +
+        "${waitingCount.get()} waiting · peak ${peakCount.get()}"
+
     fun enabled(prefs: SharedPreferences): Boolean = prefs.getBoolean("imgq_on", true)
 
     private val IMAGE_EXT = listOf(
@@ -56,8 +67,15 @@ object ImageQueue {
         var acquired = false
         var stream: FilterInputStream? = null
         return try {
-            acquired = gate.tryAcquire(ACQUIRE_TIMEOUT_S, TimeUnit.SECONDS)
+            waitingCount.incrementAndGet()
+            try {
+                acquired = gate.tryAcquire(ACQUIRE_TIMEOUT_S, TimeUnit.SECONDS)
+            } finally {
+                waitingCount.decrementAndGet()
+            }
             if (!acquired) return null
+            val now = activeCount.incrementAndGet()
+            peakCount.accumulateAndGet(now) { a, b -> maxOf(a, b) }
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 20000
@@ -84,10 +102,16 @@ object ImageQueue {
             }
             val body: InputStream = if (code in 200..299) conn.inputStream else conn.errorStream
                 ?: conn.inputStream
+            val closedOnce = java.util.concurrent.atomic.AtomicBoolean(false)
             val releasing = object : FilterInputStream(body) {
                 override fun close() {
+                    // Guarded: close() may be called more than once,
+                    // but the permit and the active counter must be
+                    // released exactly once.
+                    if (!closedOnce.compareAndSet(false, true)) return
                     try { super.close() } catch (e: Exception) { }
                     try { conn.disconnect() } catch (e: Exception) { }
+                    activeCount.decrementAndGet()
                     gate.release()
                 }
             }
@@ -99,14 +123,16 @@ object ImageQueue {
             resp.setStatusCodeAndReasonPhrase(code, reason)
             resp.setResponseHeaders(headers)
             acquired = false // the stream owns the permit from here
+            servedCount.incrementAndGet()
             resp
         } catch (e: Exception) {
-            // If the stream was created, closing it releases the permit;
-            // otherwise release directly. Never both (double release
-            // would inflate the gate).
+            // If the stream was created, closing it releases the permit
+            // and the counter; otherwise release both directly. Never
+            // both twice (a double release would inflate the gate).
             if (stream != null) {
                 try { stream?.close() } catch (e2: Exception) { }
             } else if (acquired) {
+                activeCount.decrementAndGet()
                 gate.release()
             }
             null
