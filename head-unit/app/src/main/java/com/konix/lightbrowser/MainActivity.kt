@@ -339,20 +339,9 @@ class MainActivity : Activity() {
             }
         }
 
-        // Auto-hide bars (v1.6.0): touching the page restarts the hide timer;
-        // touching while the bars are hidden brings them back.
-        web.setOnTouchListener { _, ev ->
-            if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
-                // Unified (v1.8.14): in auto-hide (floating) mode a
-                // page touch summons the bars; in manual (docked) mode
-                // only the half-circle handle controls them, so a
-                // touch never resizes the page.
-                if (barsHidden) {
-                    if (prefs.getBoolean("autohide", true)) showBars()
-                } else scheduleHide()
-            }
-            false
-        }
+        // (v1.8.15: the page-touch listener that summoned the bars and
+        // restarted their hide timer is REMOVED at Achour's request —
+        // the half-circle handle is the only show/hide controller.)
         // Long-press menus (v1.6.0): links and images
         web.setOnLongClickListener {
             val hr = web.hitTestResult
@@ -391,7 +380,7 @@ class MainActivity : Activity() {
                 setColor(Color.parseColor("#0A84FF"))
                 cornerRadii = floatArrayOf(48f, 48f, 48f, 48f, 0f, 0f, 0f, 0f)
             }
-            setImageBitmap(threeDotsBitmap())
+            setImageBitmap(threeDotsBitmap(false))
             scaleType = ImageView.ScaleType.CENTER
             contentDescription = "Show bars / menu"
             visibility = View.VISIBLE
@@ -526,11 +515,12 @@ class MainActivity : Activity() {
 
     /** Three white dots for the half-circle handle, drawn as a bitmap
      *  (the head unit's font cannot be trusted with bullet glyphs). */
-    private fun threeDotsBitmap(): android.graphics.Bitmap {
-        val bmp = android.graphics.Bitmap.createBitmap(76, 24, android.graphics.Bitmap.Config.ARGB_8888)
+    private fun threeDotsBitmap(big: Boolean): android.graphics.Bitmap {
+        val s = if (big) 2 else 1
+        val bmp = android.graphics.Bitmap.createBitmap(76 * s, 24 * s, android.graphics.Bitmap.Config.ARGB_8888)
         val c = android.graphics.Canvas(bmp)
         val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-        for (cx in listOf(14f, 38f, 62f)) c.drawCircle(cx, 12f, 7f, p)
+        for (cx in listOf(14f, 38f, 62f)) c.drawCircle(cx * s, 12f * s, 7f * s, p)
         return bmp
     }
 
@@ -608,8 +598,16 @@ class MainActivity : Activity() {
             }
         }
         // The half-circle handle rules both orientations now; it must
-        // stay above the bars it summons.
+        // stay above the bars it summons. In portrait it is twice the
+        // landscape size (v1.8.15, Achour's request): 192x96 vs 96x48.
         if (::rootLayout.isInitialized) {
+            val bw = if (land) 96 else 192
+            val bh = if (land) 48 else 96
+            semiBtn?.layoutParams = FrameLayout.LayoutParams(bw, bh,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            (semiBtn?.background as? GradientDrawable)?.cornerRadii =
+                floatArrayOf(bh.toFloat(), bh.toFloat(), bh.toFloat(), bh.toFloat(), 0f, 0f, 0f, 0f)
+            semiBtn?.setImageBitmap(threeDotsBitmap(!land))
             semiBtn?.visibility = View.VISIBLE
             semiBtn?.bringToFront()
         }
