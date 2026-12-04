@@ -933,6 +933,15 @@ class MainActivity : Activity() {
         return prefs.getBoolean("adblock_off_$h", false)
     }
 
+    /** Per-site font exception (v1.8.17): pref fonts_ok_<host>, set from
+     *  the menu's "Fonts for this site" item. Font blocking is ON by
+     *  default since v1.8.17; this is the per-site unblock. */
+    private fun fontsAllowedFor(wv: WebView?): Boolean {
+        val h = try { android.net.Uri.parse(wv?.url ?: "").host } catch (e: Exception) { null }
+            ?: return false
+        return prefs.getBoolean("fonts_ok_$h", false)
+    }
+
     /** Shared request interception (main window + popups): script plugin
      *  filter/cache rules first, then the built-in ad blocklist (unless
      *  the user switched AdBlock off for this page's site). */
@@ -946,10 +955,11 @@ class MainActivity : Activity() {
                 }
                 KxPlugins.intercept(this, prefs, r)?.let { return it }
                 // Web-font block (v1.8.16, his speed pick 3): font files
-                // are heavy and hold up text rendering. With the toggle
-                // on, font requests get an empty reply and the page
-                // falls back to the system fonts.
-                if (prefs.getBoolean("block_fonts", false) && isFontRequest(r, u)) {
+                // are heavy and hold up text rendering. Blocked font
+                // requests get an empty reply and the page falls back to
+                // the system fonts. v1.8.17: blocking is ON by default,
+                // with a per-site unblock (fonts_ok_<host>).
+                if (prefs.getBoolean("block_fonts", true) && !fontsAllowedFor(wv) && isFontRequest(r, u)) {
                     return WebResourceResponse("application/octet-stream", null, ByteArrayInputStream(ByteArray(0)))
                 }
                 // Image queue (v1.8.9, plug-in module): at most 4
@@ -1342,6 +1352,7 @@ class MainActivity : Activity() {
     private fun showMenu() {
         val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
         val adOff = host != null && prefs.getBoolean("adblock_off_$host", false)
+        val fontsOk = host != null && prefs.getBoolean("fonts_ok_$host", false)
         showGroupedMenu("Menu \u2014 ${AdBlock.blocked} ads/trackers blocked", listOf(
             listOf(
                 "Add bookmark" to {
@@ -1403,6 +1414,13 @@ class MainActivity : Activity() {
                     if (host != null) {
                         prefs.edit().putBoolean("adblock_off_$host", !adOff).apply()
                         Toast.makeText(this, "AdBlock ${if (adOff) "ON" else "OFF"} for $host", Toast.LENGTH_SHORT).show()
+                        web.reload()
+                    } else Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show()
+                },
+                "Fonts for this site: ${if (fontsOk) "Allowed" else "Blocked"}" to {
+                    if (host != null) {
+                        prefs.edit().putBoolean("fonts_ok_$host", !fontsOk).apply()
+                        Toast.makeText(this, "Fonts ${if (fontsOk) "blocked" else "allowed"} for $host", Toast.LENGTH_SHORT).show()
                         web.reload()
                     } else Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show()
                 },
@@ -1692,6 +1710,12 @@ class MainActivity : Activity() {
             geoCallback = null; geoOrigin = null
             if (cb != null && origin != null) cb.invoke(origin, granted, false)
             if (!granted) Toast.makeText(this, "Location permission denied — sites cannot use your location", Toast.LENGTH_SHORT).show()
+        }
+        if (requestCode == BtSync.REQ_BT) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) Toast.makeText(this, "Bluetooth permission denied — cookie sync cannot run", Toast.LENGTH_SHORT).show()
+            return
         }
         if (requestCode == REQ_STORAGE) {
             if (hasStoragePerm()) Toast.makeText(this, "Storage permission granted", Toast.LENGTH_SHORT).show()
@@ -2212,8 +2236,8 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "APK install prompt " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
-                "Block web fonts: ${onOff("block_fonts")}" to {
-                    val on = !prefs.getBoolean("block_fonts", false)
+                "Block web fonts: ${onOffDefault("block_fonts")}" to {
+                    val on = !prefs.getBoolean("block_fonts", true)
                     prefs.edit().putBoolean("block_fonts", on).apply()
                     Toast.makeText(this, "Web fonts " + if (on) "blocked" else "allowed", Toast.LENGTH_SHORT).show()
                     showTools()
@@ -2232,6 +2256,7 @@ class MainActivity : Activity() {
             listOf(
                 "Auto-clear sites..." to { showSiteListManager("Auto-clear sites (data wiped at exit)", "autoclear_sites") },
                 "No service worker sites..." to { showSiteListManager("Sites that may not use a service worker", "nosw_sites") },
+                "Sync cookies via Bluetooth..." to { BtSync.showSync(this@MainActivity, prefs) },
                 "Export backup" to { exportBackup() },
                 "Import backup" to { importBackupPicker() }
             )
@@ -2551,6 +2576,7 @@ class MainActivity : Activity() {
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
         DownloadManager.eventListener = null
+        BtSync.stopServer()
         uiHandler.removeCallbacks(hideRunnable)
         if (::web.isInitialized) web.destroy()
         super.onDestroy()
