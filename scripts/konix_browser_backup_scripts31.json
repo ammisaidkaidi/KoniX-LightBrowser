@@ -1,0 +1,221 @@
+{
+ "scripts": [
+  {
+   "name": "YouTube Auto HD",
+   "pattern": "youtube.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function setQ(){var p=document.getElementById('movie_player');\n if(p&&p.setPlaybackQualityRange){try{p.setPlaybackQualityRange('highres','highres');}catch(e){}}}\nsetQ(); var n=0; var iv=setInterval(function(){setQ(); if(++n>40)clearInterval(iv);},1500);\ndocument.addEventListener('yt-navigate-finish',function(){n=0;setQ();});"
+  },
+  {
+   "name": "YouTube: stop autopause",
+   "pattern": "youtube.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "try{Object.defineProperty(document,'hidden',{value:false,configurable:true});\n Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});}catch(e){}\ndocument.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation();},true);\nsetInterval(function(){\n var d=document.querySelector('yt-confirm-dialog-renderer, tp-yt-paper-dialog');\n if(d){var b=d.querySelector('#confirm-button button, button');\n  if(b&&/still watching|continue watching/i.test(d.textContent||'')){b.click();}}\n},2000);"
+  },
+  {
+   "name": "YouTube SponsorBlock skip",
+   "pattern": "youtube.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var segs=[], curId='';\nfunction vid(){var m=location.search.match(/[?&]v=([\\w-]{6,})/);return m?m[1]:'';}\nfunction load(){var id=vid(); if(!id||id===curId)return; curId=id; segs=[];\n fetch('https://sponsor.ajay.app/api/skipSegments?videoID='+id+\n  '&categories=%5B%22sponsor%22,%22selfpromo%22,%22interaction%22%5D')\n .then(function(r){return r.json();}).then(function(j){\n   segs=(j||[]).map(function(s){return s.segment;});\n   if(segs.length&&window.kx)kx.toast('SponsorBlock: '+segs.length+' segment(s) will be skipped');\n }).catch(function(){});}\nsetInterval(load,1500);\ndocument.addEventListener('timeupdate',function(e){\n var v=e.target; if(!v||v.tagName!=='VIDEO')return;\n for(var i=0;i<segs.length;i++){var s=segs[i];\n  if(v.currentTime>=s[0]&&v.currentTime<s[1]-0.2){v.currentTime=s[1];\n   if(window.kx)kx.toast('Sponsor skipped'); break;}}\n},true);\nload();"
+  },
+  {
+   "name": "Video keys for every site",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var osd=null;\nfunction show(t){if(!osd){osd=document.createElement('div');\n osd.style.cssText='position:fixed;left:50%;top:18%;transform:translateX(-50%);background:rgba(0,0,0,.75);color:#fff;padding:10px 18px;border-radius:10px;font-size:20px;z-index:2147483647;pointer-events:none';\n document.body.appendChild(osd);}\n osd.textContent=t; osd.style.display='block';\n clearTimeout(osd._h); osd._h=setTimeout(function(){osd.style.display='none';},900);}\nfunction vid(){var vs=[].slice.call(document.querySelectorAll('video'));\n var p=vs.filter(function(v){return !v.paused&&!v.ended;});\n if(p.length)return p[0];\n vs.sort(function(a,b){return b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight;});\n return vs[0]||null;}\ndocument.addEventListener('keydown',function(e){\n var t=e.target;\n if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))return;\n var v=vid(); if(!v)return;\n var k=e.key;\n if(k==='ArrowRight'){v.currentTime+=10;show('+10s');}\n else if(k==='ArrowLeft'){v.currentTime-=10;show('-10s');}\n else if(k==='ArrowUp'){v.volume=Math.min(1,v.volume+0.1);show('Volume '+Math.round(v.volume*100)+'%');e.preventDefault();}\n else if(k==='ArrowDown'){v.volume=Math.max(0,v.volume-0.1);show('Volume '+Math.round(v.volume*100)+'%');e.preventDefault();}\n else if(k==='k'||k==='K'){if(v.paused)v.play();else v.pause();show(v.paused?'Play':'Pause');}\n else if(k==='m'||k==='M'){v.muted=!v.muted;show(v.muted?'Muted':'Sound on');}\n else if(k==='f'||k==='F'){if(v.requestFullscreen)v.requestFullscreen();}\n else if(k==='>'||k==='.') {if(e.shiftKey||k==='>'){v.playbackRate=Math.min(4,v.playbackRate+0.25);show('Speed '+v.playbackRate+'x');}}\n else if(k==='<'||k===',') {if(e.shiftKey||k==='<'){v.playbackRate=Math.max(0.25,v.playbackRate-0.25);show('Speed '+v.playbackRate+'x');}}\n else if(/^[0-9]$/.test(k)&&v.duration){v.currentTime=v.duration*(+k)/10;show(k+'0%');}\n else return;\n},true);"
+  },
+  {
+   "name": "Stream finder (M3U8 detector)",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var RE=/\\.(m3u8|mpd|mp4|webm|mov|mp3|m4a)(\\?|#|$)/i;\nfunction found(){var out={},add=function(u){if(u&&RE.test(u))out[u]=1;};\n try{performance.getEntriesByType('resource').forEach(function(e){add(e.name);});}catch(e){}\n document.querySelectorAll('video, audio, source').forEach(function(el){add(el.currentSrc||el.src);});\n var m=(document.documentElement.innerHTML||'').match(/https?:\\/\\/[^\\s\"'<>\\\\]+\\.m3u8[^\\s\"'<>\\\\]*/g);\n (m||[]).forEach(add);\n return Object.keys(out);}\nfunction panel(){var old=document.getElementById('kx-streams'); if(old){old.remove();return;}\n var list=found();\n var d=document.createElement('div'); d.id='kx-streams';\n d.style.cssText='position:fixed;inset:8% 5%;background:#141416;color:#fff;z-index:2147483647;border-radius:14px;padding:16px;overflow:auto;font-size:15px;border:1px solid #3a3a3e';\n var h='<div style=\"font-size:18px;margin-bottom:10px\">Streams found: '+list.length+'</div>';\n if(!list.length)h+='<div>No stream URLs yet — press play on the video first, then reopen.</div>';\n list.forEach(function(u,i){h+='<div style=\"margin:10px 0;word-break:break-all\"><div>'+u+'</div>'+\n  '<button data-i=\"'+i+'\" class=\"kxdl\" style=\"background:#0A84FF;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin-top:4px\">Download</button></div>';});\n h+='<button id=\"kx-close\" style=\"background:#2c2c2e;color:#fff;border:0;border-radius:8px;padding:10px 18px;margin-top:8px\">Close</button>';\n d.innerHTML=h; document.body.appendChild(d);\n d.querySelectorAll('.kxdl').forEach(function(b){b.onclick=function(){\n   var u=list[+b.getAttribute('data-i')];\n   if(window.kx&&kx.download)kx.download(u); else location.href=u;};});\n document.getElementById('kx-close').onclick=function(){d.remove();};}\nvar btn=document.createElement('div'); btn.textContent='Streams';\nbtn.style.cssText='position:fixed;right:12px;bottom:150px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nbtn.onclick=panel; document.body.appendChild(btn);"
+  },
+  {
+   "name": "Volume booster",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var ctx=null, wired=new WeakSet();\nfunction wire(v){if(wired.has(v))return; wired.add(v);\n try{ if(!ctx)ctx=new (window.AudioContext||window.webkitAudioContext)();\n  var src=ctx.createMediaElementSource(v);\n  var g=ctx.createGain(); g.gain.value=+(localStorage.getItem('kx_vol_boost')||'1');\n  src.connect(g); g.connect(ctx.destination); v._kxGain=g;\n }catch(e){}}\nfunction ui(){if(document.getElementById('kx-vol'))return;\n var v=document.querySelector('video'); if(!v)return; wire(v);\n var d=document.createElement('div'); d.id='kx-vol';\n d.style.cssText='position:fixed;left:12px;bottom:150px;background:rgba(20,20,22,.85);color:#fff;padding:8px 12px;border-radius:16px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e';\n d.innerHTML='Vol <b id=\"kx-vol-v\"></b> <button id=\"kx-vol-d\" style=\"background:#2c2c2e;color:#fff;border:0;border-radius:8px;padding:4px 10px\">-</button> <button id=\"kx-vol-u\" style=\"background:#0A84FF;color:#fff;border:0;border-radius:8px;padding:4px 10px\">+</button>';\n document.body.appendChild(d);\n var lab=d.querySelector('#kx-vol-v');\n function cur(){var vv=document.querySelector('video');return (vv&&vv._kxGain)?vv._kxGain.gain.value:1;}\n function set(x){x=Math.max(1,Math.min(3,x));localStorage.setItem('kx_vol_boost',x);\n  document.querySelectorAll('video').forEach(function(vv){wire(vv);if(vv._kxGain)vv._kxGain.gain.value=x;});\n  lab.textContent=Math.round(x*100)+'%';}\n lab.textContent=Math.round(cur()*100)+'%';\n d.querySelector('#kx-vol-u').onclick=function(){set(cur()+0.5);};\n d.querySelector('#kx-vol-d').onclick=function(){set(cur()-0.5);};}\nsetInterval(ui,2500);"
+  },
+  {
+   "name": "YouTube subtitle download (SRT)",
+   "pattern": "youtube.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function srtTime(t){var h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=Math.floor(t%60),ms=Math.floor((t%1)*1000);\n function p(n,l){return String(n).padStart(l||2,'0');}\n return p(h)+':'+p(m)+':'+p(s)+','+p(ms,3);}\nfunction save(){try{\n var pr=window.ytInitialPlayerResponse;\n var tracks=pr&&pr.captions&&pr.captions.playerCaptionsTracklistRenderer&&\n  pr.captions.playerCaptionsTracklistRenderer.captionTracks;\n if(!tracks||!tracks.length){kx.toast('No subtitles on this video');return;}\n var tr=tracks.filter(function(t){return t.kind!=='asr';})[0]||tracks[0];\n fetch(tr.baseUrl+'&fmt=json3').then(function(r){return r.json();}).then(function(j){\n  var out='',i=1;\n  (j.events||[]).forEach(function(ev){ if(!ev.segs)return;\n   var txt=ev.segs.map(function(s){return s.utf8;}).join('').trim(); if(!txt)return;\n   var st=ev.tStartMs/1000, en=st+(ev.dDurationMs||2000)/1000;\n   out+=i+++'\\n'+srtTime(st)+' --> '+srtTime(en)+'\\n'+txt+'\\n\\n';});\n  var id=(location.search.match(/[?&]v=([\\w-]+)/)||[])[1]||'video';\n  if(window.kx&&kx.fileWrite){kx.fileWrite('subs_'+id+'.srt',out).then(function(){kx.toast('Subtitles saved to Downloads');});}\n  else kx.toast('Bridge unavailable on this page');\n }).catch(function(){kx.toast('Subtitle download failed');});\n}catch(e){kx.toast('Subtitle download failed');}}\nvar b=document.createElement('div'); b.textContent='CC SRT';\nb.style.cssText='position:fixed;right:12px;bottom:150px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=function(){if(window.kx)save();}; document.body.appendChild(b);"
+  },
+  {
+   "name": "Video snapshot (save frame)",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function snap(){var v=document.querySelector('video');\n if(!v||!v.videoWidth){if(window.kx)kx.toast('No video on this page');return;}\n try{var c=document.createElement('canvas'); c.width=v.videoWidth; c.height=v.videoHeight;\n  c.getContext('2d').drawImage(v,0,0);\n  var url=c.toDataURL('image/png');\n  var ov=document.createElement('div');\n  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center';\n  ov.innerHTML='<img src=\"'+url+'\" style=\"max-width:96%;max-height:82%;border-radius:8px\">'+\n   '<div style=\"color:#fff;margin-top:12px;font-size:16px\">Long-press the image, then \"Save image\"</div>'+\n   '<button style=\"background:#0A84FF;color:#fff;border:0;border-radius:10px;padding:12px 22px;margin-top:10px;font-size:16px\">Close</button>';\n  ov.querySelector('button').onclick=function(){ov.remove();};\n  document.body.appendChild(ov);\n }catch(e){if(window.kx)kx.toast('This video cannot be captured (protected stream)');}}\nvar b=document.createElement('div'); b.textContent='Snap';\nb.style.cssText='position:fixed;right:12px;bottom:200px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=snap;\nsetInterval(function(){var v=document.querySelector('video');\n b.style.display=(v&&v.videoWidth)?'block':'none';},2000);\ndocument.body.appendChild(b);"
+  },
+  {
+   "name": "Instagram download buttons",
+   "pattern": "instagram.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function addBtns(){document.querySelectorAll('article').forEach(function(a){\n if(a.querySelector('.kx-igdl'))return;\n var media=a.querySelector('video')||a.querySelector('img[srcset]');\n if(!media)return;\n var b=document.createElement('button'); b.className='kx-igdl'; b.textContent='Save';\n b.style.cssText='background:#0A84FF;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:6px;font-size:14px;cursor:pointer;position:relative;z-index:50';\n b.onclick=function(e){e.preventDefault();e.stopPropagation();\n  var v=a.querySelector('video');\n  var url=v?(v.currentSrc||v.src):(a.querySelector('img[srcset]')||{}).src;\n  if(!url){kx.toast('No media found in this post');return;}\n  if(url.indexOf('blob:')===0){kx.toast('This video streams in pieces — use the Stream finder instead');return;}\n  kx.download(url);};\n (a.querySelector('section')||a).appendChild(b);});}\nsetInterval(addBtns,2000);"
+  },
+  {
+   "name": "X / Twitter media download",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "if(!/(^|\\.)(twitter\\.com|x\\.com)$/.test(location.hostname)) return;\nfunction addBtns(){document.querySelectorAll('article').forEach(function(a){\n if(a.querySelector('.kx-xdl'))return;\n var img=a.querySelector('img[src*=\"pbs.twimg.com/media\"]');\n var vid=a.querySelector('video');\n if(!img&&!vid)return;\n var b=document.createElement('button'); b.className='kx-xdl'; b.textContent='Save media';\n b.style.cssText='background:#0A84FF;color:#fff;border:0;border-radius:8px;padding:6px 12px;margin:6px;font-size:13px;cursor:pointer';\n b.onclick=function(e){e.preventDefault();e.stopPropagation();\n  var v=a.querySelector('video');\n  if(v&&(v.currentSrc||v.src)&&String(v.currentSrc||v.src).indexOf('blob:')!==0){kx.download(v.currentSrc||v.src);return;}\n  var im=a.querySelector('img[src*=\"pbs.twimg.com/media\"]');\n  if(im){var u=im.src.replace(/([?&])name=[^&]*/,'$1name=orig'); if(u===im.src)u=im.src+(im.src.indexOf('?')>=0?'&':'?')+'name=orig';\n   kx.download(u);return;}\n  kx.toast('Media not directly downloadable here');};\n a.appendChild(b);});}\nsetInterval(addBtns,2000);"
+  },
+  {
+   "name": "Facebook clean feed",
+   "pattern": "facebook.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var WORDS=['Sponsored','Suggested for you','Suggested','مموّل','إعلان','اقتراحات لك','Commandité','Sponsorisé'];\nfunction clean(){document.querySelectorAll('div[data-pagelet^=\"FeedUnit\"], div[role=\"article\"]').forEach(function(u){\n if(u.style.display==='none')return;\n var t=(u.textContent||'').slice(0,400);\n for(var i=0;i<WORDS.length;i++){ if(t.indexOf(WORDS[i])>=0){u.style.display='none';break;} }\n});}\nsetInterval(clean,2500);"
+  },
+  {
+   "name": "Image viewer +",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function openViewer(src){var rot=0,zoom=1;\n var ov=document.createElement('div');\n ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.94);z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden';\n var img=document.createElement('img'); img.src=src;\n img.style.cssText='max-width:96%;max-height:80%;transition:transform .15s';\n var bar=document.createElement('div'); bar.style.cssText='margin-top:14px;display:flex;gap:8px';\n function btn(label,fn){var b=document.createElement('button');b.textContent=label;\n  b.style.cssText='background:#2c2c2e;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;cursor:pointer';\n  b.onclick=fn;bar.appendChild(b);}\n function apply(){img.style.transform='rotate('+rot+'deg) scale('+zoom+')';}\n btn('Rotate',function(){rot=(rot+90)%360;apply();});\n btn('Zoom +',function(){zoom=Math.min(4,zoom+0.25);apply();});\n btn('Zoom -',function(){zoom=Math.max(0.25,zoom-0.25);apply();});\n btn('Save',function(){if(window.kx)kx.download(src);});\n btn('Close',function(){ov.remove();});\n ov.appendChild(img); ov.appendChild(bar); document.body.appendChild(ov);}\ndocument.addEventListener('click',function(e){\n var img=e.target;\n if(!img||img.tagName!=='IMG')return;\n if(img.closest('#kx-streams'))return;\n var r=img.getBoundingClientRect();\n if(r.width<140||r.height<140)return;\n e.preventDefault(); e.stopPropagation();\n openViewer(img.currentSrc||img.src);\n},true);"
+  },
+  {
+   "name": "TikTok clean + download",
+   "pattern": "tiktok.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function clean(){document.querySelectorAll('[data-e2e=\"recommend-list-item-container\"], div[class*=\"DivItemContainer\"]').forEach(function(u){\n var t=(u.textContent||'').slice(0,300);\n if(/\\bAd\\b|Promoted|Sponsored|إعلان/.test(t))u.style.display='none';});}\nsetInterval(clean,2500);\nfunction addBtn(){if(document.getElementById('kx-ttdl'))return;\n var v=document.querySelector('video'); if(!v)return;\n var b=document.createElement('div'); b.id='kx-ttdl'; b.textContent='Download';\n b.style.cssText='position:fixed;right:12px;bottom:150px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\n b.onclick=function(){var vv=document.querySelector('video');\n  var u=vv&&(vv.currentSrc||vv.src);\n  if(u&&u.indexOf('blob:')!==0)kx.download(u);\n  else kx.toast('Stream not directly downloadable — try the Stream finder');};\n document.body.appendChild(b);}\nsetInterval(addBtn,2500);"
+  },
+  {
+   "name": "TikTok: stop forced app redirect",
+   "pattern": "tiktok.com",
+   "enabled": true,
+   "trigger": "start",
+   "code": "// TikTok pushes visitors into the app: scheme links (intent://, snssdk*,\n// musically://), auto-clicked \"Open app\" buttons and full-screen\n// interstitials. This script blocks all four layers.\nvar BAD=/^(intent|snssdk\\d*|musically|tiktok|bytedance|aweme|sslocalstorage):/i;\nfunction bad(u){return typeof u==='string'&&(BAD.test(u)||u.indexOf('intent://')>=0);}\n// 1) window.open\nvar _open=window.open;\nwindow.open=function(u){ if(bad(u))return null; return _open.apply(this,arguments); };\n// 2) programmatic anchor clicks on app links\ntry{var _click=HTMLAnchorElement.prototype.click;\n HTMLAnchorElement.prototype.click=function(){ if(bad(this.href))return; return _click.apply(this,arguments); };\n}catch(e){}\n// 3) location.assign / replace\ntry{var _as=Location.prototype.assign,_rp=Location.prototype.replace;\n Location.prototype.assign=function(u){ if(bad(u))return; return _as.apply(this,arguments); };\n Location.prototype.replace=function(u){ if(bad(u))return; return _rp.apply(this,arguments); };\n}catch(e){}\n// 4) real clicks (user taps and page auto-clicks alike)\ndocument.addEventListener('click',function(e){\n var a=e.target&&e.target.closest?e.target.closest('a'):null;\n if(a&&bad(a.href)){e.preventDefault();e.stopImmediatePropagation();}\n},true);\n// 5) remove the app banner / interstitial from the DOM, keep removing it\nvar WORDS=/open (in )?the app|open tiktok|get the app|افتح التطبيق|افتح في التطبيق|ouvrir l'application/i;\nfunction clean(){\n document.querySelectorAll('div,section,aside').forEach(function(el){\n  var cs=getComputedStyle(el);\n  if((cs.position==='fixed'||cs.position==='sticky')&&el.offsetHeight>0&&el.offsetHeight<220\n     &&WORDS.test(el.textContent||'')) el.style.display='none';\n });\n}\nsetInterval(clean,1200);\nif(window.kx)kx.toast('TikTok app redirect blocked');"
+  },
+  {
+   "name": "SoundCloud download",
+   "pattern": "soundcloud.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function streams(){var out={};\n try{performance.getEntriesByType('resource').forEach(function(e){\n  if(/sndcdn\\.com|soundcloud\\.com.*stream/i.test(e.name)&&/\\.(mp3|m4a|opus|aac)/i.test(e.name))out[e.name]=1;});}catch(e){}\n return Object.keys(out);}\nvar b=document.createElement('div'); b.textContent='Download track';\nb.style.cssText='position:fixed;right:12px;bottom:150px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=function(){var l=streams();\n if(l.length)kx.download(l[0]);\n else kx.toast('Press play on the track first, then tap again');};\ndocument.body.appendChild(b);"
+  },
+  {
+   "name": "Old Reddit redirect",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "start",
+   "code": "if(/(^|\\.)reddit\\.com$/.test(location.hostname)&&location.hostname!=='old.reddit.com'\n   &&location.pathname.indexOf('/gallery')!==0&&location.pathname.indexOf('/prefs')!==0){\n location.replace('https://old.reddit.com'+location.pathname+location.search+location.hash);}"
+  },
+  {
+   "name": "Wikipedia enhancer",
+   "pattern": "wikipedia.org",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var s=document.createElement('style');\ns.textContent='#toc{position:sticky;top:8px;max-height:92vh;overflow:auto}' +\n '.mw-parser-output{font-size:17px;line-height:1.55}' +\n 'table.wikitable{display:block;overflow-x:auto;max-width:100%}' +\n '#siteNotice,.mw-notice{display:none}';\ndocument.documentElement.appendChild(s);"
+  },
+  {
+   "name": "IMDb extra ratings",
+   "pattern": "imdb.com",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var m=location.pathname.match(/\\/title\\/(tt\\d+)/); if(!m)return;\nvar tt=m[1];\nvar box=document.createElement('div');\nbox.style.cssText='background:#141416;color:#fff;padding:10px 14px;border-radius:10px;margin:10px 0;font-size:15px;border:1px solid #3a3a3e';\nbox.innerHTML='More ratings: <a style=\"color:#0A84FF\" target=\"_blank\" href=\"https://www.rottentomatoes.com/search?search='+\n encodeURIComponent(document.title.replace(/ - IMDb.*/,'').replace(/\\(\\d{4}\\).*/,''))+'\">Rotten Tomatoes</a> · '+\n '<a style=\"color:#0A84FF\" target=\"_blank\" href=\"https://www.metacritic.com/search/all/'+\n encodeURIComponent(document.title.replace(/ - IMDb.*/,'').replace(/\\(\\d{4}\\).*/,''))+'/results\">Metacritic</a>'+\n '<div id=\"kx-omdb\" style=\"margin-top:6px\"></div>';\nfunction place(){var h=document.querySelector('[data-testid=\"hero-rating-bar__aggregate-rating\"]')||\n document.querySelector('h1'); if(h&&!document.getElementById('kx-omdb')){h.parentElement.appendChild(box);return true;} return false;}\nvar iv=setInterval(function(){if(place())clearInterval(iv);},800); setTimeout(function(){clearInterval(iv);},15000);\nvar key=''; try{key=localStorage.getItem('kx_omdb_key')||'';}catch(e){}\nif(!key&&window.kx){ /* a free key from omdbapi.com unlocks automatic scores */\n setTimeout(function(){var k=prompt('Optional: paste a free OMDb API key (omdbapi.com) to show RT/Metacritic scores automatically. Cancel to just keep the links.','');\n  if(k){try{localStorage.setItem('kx_omdb_key',k.trim());}catch(e){} location.reload();}},2500);}\nif(key){fetch('https://www.omdbapi.com/?i='+tt+'&apikey='+encodeURIComponent(key))\n .then(function(r){return r.json();}).then(function(j){\n  var el=document.getElementById('kx-omdb'); if(!el)return;\n  var parts=[];\n  (j.Ratings||[]).forEach(function(r){parts.push(r.Source+': '+r.Value);});\n  if(j.Metascore&&j.Metascore!=='N/A')parts.push('Metascore: '+j.Metascore);\n  el.textContent=parts.join('  ·  ')||'No extra ratings found.';\n }).catch(function(){});}"
+  },
+  {
+   "name": "Warm night tint",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var h=new Date().getHours();\nvar op=(h>=19||h<7)?0.20:0.10;\nvar d=document.createElement('div');\nd.style.cssText='position:fixed;inset:0;background:#ff9329;opacity:'+op+\n ';mix-blend-mode:multiply;pointer-events:none;z-index:2147483647';\ndocument.documentElement.appendChild(d);"
+  },
+  {
+   "name": "One-tap clean PDF",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "function bestNode(){var cands=document.querySelectorAll('article, main, [role=\"main\"]');\n var best=null,bs=0;\n (cands.length?cands:document.querySelectorAll('div')).forEach(function(el){\n  var t=(el.innerText||'').length; if(t>bs){bs=t;best=el;}});\n return best;}\nvar b=document.createElement('div'); b.textContent='Clean PDF';\nb.style.cssText='position:fixed;right:12px;bottom:250px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=function(){var n=bestNode(); if(!n){kx.toast('No article found on this page');return;}\n var clone=n.cloneNode(true); clone.id='kx-print-root';\n document.body.appendChild(clone);\n var st=document.createElement('style');\n st.textContent='@media print{body>*{display:none!important}#kx-print-root{display:block!important;color:#000;background:#fff}}';\n document.head.appendChild(st);\n kx.pdf();\n setTimeout(function(){clone.remove();st.remove();},4000);};\ndocument.body.appendChild(b);"
+  },
+  {
+   "name": "AMP to normal page",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "start",
+   "code": "(function(){try{\n var u=location.href;\n var isAmp=/\\/amp(\\/|$|\\?)|ampproject\\.org|[?&]output=1|amp=1/.test(u)||location.hostname.indexOf('amp.')===0;\n if(!isAmp)return;\n var c=document.querySelector('link[rel=\"canonical\"]');\n var target=c&&c.href;\n if(!target){var m=u.match(/amp\\/s\\/(.+)$/); if(m)target='https://'+m[1];}\n if(target&&target!==u)location.replace(target);\n}catch(e){}})();"
+  },
+  {
+   "name": "Enable right-click & copy",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "start",
+   "code": "['contextmenu','selectstart','copy','cut','dragstart'].forEach(function(ev){\n window.addEventListener(ev,function(e){e.stopPropagation();},true);\n document.addEventListener(ev,function(e){e.stopPropagation();},true);});\nvar s=document.createElement('style');\ns.textContent='*{user-select:text!important;-webkit-user-select:text!important;-webkit-touch-callout:default!important}';\ndocument.documentElement.appendChild(s);\nsetInterval(function(){\n ['oncontextmenu','onselectstart','oncopy','oncut','ondragstart'].forEach(function(a){\n  if(document[a])document[a]=null;\n  if(document.body&&document.body[a])document.body[a]=null;});\n},2000);"
+  },
+  {
+   "name": "Clean reading view",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var total=0; document.querySelectorAll('p').forEach(function(p){total+=(p.innerText||'').length;});\nif(total<1200)return;\nfunction bestNode(){var cands=document.querySelectorAll('article, main, [role=\"main\"]');\n var best=null,bs=0;\n (cands.length?cands:document.querySelectorAll('div')).forEach(function(el){\n  var t=(el.innerText||'').length; if(t>bs){bs=t;best=el;}});\n return best;}\nvar b=document.createElement('div'); b.textContent='Read';\nb.style.cssText='position:fixed;right:12px;bottom:250px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=function(){var n=bestNode(); if(!n)return;\n var ov=document.createElement('div');\n ov.style.cssText='position:fixed;inset:0;background:#101012;color:#e8e8ea;z-index:2147483647;overflow:auto;padding:26px 20px 60px;font-size:19px;line-height:1.65';\n var title=(document.querySelector('h1')||{}).innerText||document.title;\n var html='<h1 style=\"font-size:26px;line-height:1.3\">'+title.replace(/</g,'&lt;')+'</h1>';\n n.querySelectorAll('p, h2, h3, li, blockquote').forEach(function(el){\n  var t=(el.innerText||'').trim(); if(t.length<2)return;\n  var tag=el.tagName==='H2'||el.tagName==='H3'?'h2':'p';\n  html+='<'+tag+'>'+t.replace(/</g,'&lt;')+'</'+tag+'>';});\n html+='<button id=\"kx-read-close\" style=\"background:#0A84FF;color:#fff;border:0;border-radius:10px;padding:14px 24px;font-size:17px;margin-top:20px\">Close</button>';\n ov.innerHTML=html; document.body.appendChild(ov);\n ov.querySelector('#kx-read-close').onclick=function(){ov.remove();};};\ndocument.body.appendChild(b);"
+  },
+  {
+   "name": "Translate selected text",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var btn=null;\nfunction hide(){if(btn){btn.remove();btn=null;}}\ndocument.addEventListener('mouseup',function(){\n setTimeout(function(){\n  var sel=(window.getSelection()||'').toString().trim();\n  hide(); if(!sel||sel.length>800)return;\n  var r=window.getSelection().getRangeAt(0).getBoundingClientRect();\n  btn=document.createElement('div'); btn.textContent='Translate';\n  btn.style.cssText='position:fixed;left:'+Math.max(8,r.left)+'px;top:'+Math.max(8,r.top-52)+'px;background:#0A84FF;color:#fff;padding:9px 14px;border-radius:16px;font-size:14px;z-index:2147483647;cursor:pointer';\n  btn.onclick=function(){var lang=(navigator.language||'ar').slice(0,2);\n   window.open('https://translate.google.com/?sl=auto&tl='+lang+'&text='+encodeURIComponent(sel)+'&op=translate','_blank');\n   hide();};\n  document.body.appendChild(btn);\n  setTimeout(hide,4000);\n },50);});"
+  },
+  {
+   "name": "Clean links (no tracking)",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var JUNK=['utm_source','utm_medium','utm_campaign','utm_term','utm_content','fbclid','gclid','dclid','msclkid','mc_cid','mc_eid','igshid','_ga','yclid','twclid'];\nfunction clean(u){try{var url=new URL(u,location.href);\n if(url.hostname.indexOf('google.')>=0&&url.pathname==='/url'){var q=url.searchParams.get('q')||url.searchParams.get('url'); if(q)return q;}\n if(/l\\.facebook\\.com$/.test(url.hostname)){var f=url.searchParams.get('u'); if(f)return f;}\n if(url.hostname.indexOf('youtube.')>=0&&url.pathname==='/redirect'){var y=url.searchParams.get('q'); if(y)return y;}\n JUNK.forEach(function(p){url.searchParams.delete(p);});\n return url.toString();}catch(e){return u;}}\nfunction sweep(root){(root||document).querySelectorAll('a[href]').forEach(function(a){\n var h=a.getAttribute('href'); if(!h||h.charAt(0)==='#')return;\n var c=clean(h); if(c!==h)a.setAttribute('href',c);});}\nsweep(document);\nvar pend=false;\nnew MutationObserver(function(){if(pend)return;pend=true;\n setTimeout(function(){pend=false;sweep(document);},800);}).observe(document.body,{childList:true,subtree:true});"
+  },
+  {
+   "name": "Anti-Adblock killer",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var WORDS=/ad ?block|adblocker|disable.*(block|ad)|whitelist|turn off.*block|حظر الإعلانات|مانع الإعلانات|désactivez.*bloqueur/i;\nfunction clean(){\n document.querySelectorAll('div, section, aside').forEach(function(el){\n  var cs=getComputedStyle(el);\n  if((cs.position==='fixed'||cs.position==='absolute')&&parseInt(cs.zIndex||'0')>100\n     &&WORDS.test((el.textContent||'').slice(0,300))) el.remove();\n });\n if(document.body)document.body.style.overflow='';\n if(document.documentElement)document.documentElement.style.overflow='';\n}\nsetInterval(clean,1800);"
+  },
+  {
+   "name": "Make text URLs clickable",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var RE=/((https?:\\/\\/|www\\.)[^\\s<>\"']{4,})/g;\nvar done=0;\nvar walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{\n acceptNode:function(n){\n  if(done>500)return NodeFilter.FILTER_REJECT;\n  var p=n.parentNode;\n  if(!p||/^(A|SCRIPT|STYLE|TEXTAREA|CODE|PRE|INPUT)$/.test(p.tagName))return NodeFilter.FILTER_REJECT;\n  if(p.isContentEditable)return NodeFilter.FILTER_REJECT;\n  return RE.test(n.nodeValue)?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_SKIP;}});\nvar nodes=[]; while(walker.nextNode())nodes.push(walker.currentNode);\nnodes.forEach(function(n){ if(done>500)return;\n var frag=document.createDocumentFragment(); var last=0; var txt=n.nodeValue; var m;\n RE.lastIndex=0;\n while((m=RE.exec(txt))){ if(m.index>last)frag.appendChild(document.createTextNode(txt.slice(last,m.index)));\n  var a=document.createElement('a');\n  a.href=m[1].indexOf('www.')===0?'https://'+m[1]:m[1];\n  a.textContent=m[1]; a.target='_blank'; a.style.color='#0A84FF';\n  frag.appendChild(a); last=m.index+m[1].length; done++; }\n if(last<txt.length)frag.appendChild(document.createTextNode(txt.slice(last)));\n n.parentNode.replaceChild(frag,n);});"
+  },
+  {
+   "name": "Endless Google",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "if(!/(^|\\.)google\\./.test(location.hostname)||location.pathname!=='/search')return;\nvar busy=false;\nfunction moreBtn(){var bs=document.querySelectorAll('a, button');\n for(var i=0;i<bs.length;i++){var t=(bs[i].textContent||'').trim();\n  if(/more results|more search results|نتائج أكثر|المزيد من النتائج/i.test(t))return bs[i];} return null;}\nfunction loadNext(){\n if(busy)return;\n var next=document.querySelector('a#pnnext');\n var mb=moreBtn();\n if(!next&&mb){mb.click();return;}\n if(!next)return; busy=true;\n fetch(next.href,{credentials:'same-origin'}).then(function(r){return r.text();}).then(function(html){\n  var doc=new DOMParser().parseFromString(html,'text/html');\n  var src=doc.querySelector('#rso')||doc.querySelector('#search');\n  var dst=document.querySelector('#rso')||document.querySelector('#search');\n  if(src&&dst){while(src.firstChild)dst.appendChild(src.firstChild);\n   var nn=doc.querySelector('a#pnnext');\n   var cur=document.querySelector('a#pnnext');\n   if(cur&&nn)cur.href=nn.href; else if(cur)cur.remove();}\n  busy=false;\n }).catch(function(){busy=false;});}\nwindow.addEventListener('scroll',function(){\n if(window.innerHeight+window.scrollY>document.body.scrollHeight-1200)loadNext();\n},{passive:true});"
+  },
+  {
+   "name": "Form memory",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var FIELDS=['email','tel','name','username','given-name','family-name','organization','street-address','postal-code','country'];\nfunction key(el){return el.getAttribute('autocomplete')||el.name||el.id||'';}\nfunction interesting(el){ if(el.type==='password'||el.type==='hidden'||el.type==='file')return false;\n var ac=(el.getAttribute('autocomplete')||'').toLowerCase();\n if(FIELDS.indexOf(ac)>=0)return true;\n return /email|tel|phone|name|user|address|city|zip/i.test(el.name+' '+el.id);}\nfunction save(){var data={};\n document.querySelectorAll('input, textarea').forEach(function(el){\n  if(!interesting(el))return; var k=key(el); if(k&&el.value)data[k]=el.value;});\n if(!Object.keys(data).length)return;\n if(window.kx&&kx.store){kx.store.set('formfill',JSON.stringify(data));}\n else try{localStorage.setItem('kx_formfill',JSON.stringify(data));}catch(e){}}\nfunction fill(data){if(!data)return;\n document.querySelectorAll('input, textarea').forEach(function(el){\n  if(!interesting(el))return; var k=key(el);\n  if(k&&data[k]&&!el.value){el.value=data[k];\n   el.dispatchEvent(new Event('input',{bubbles:true}));\n   el.dispatchEvent(new Event('change',{bubbles:true}));}});}\nvar loaded=null;\nif(window.kx&&kx.store){kx.store.get('formfill').then(function(v){try{loaded=JSON.parse(v||'null');}catch(e){} fill(loaded);});}\nelse try{fill(JSON.parse(localStorage.getItem('kx_formfill')||'null'));}catch(e){}\nvar t=null;\ndocument.addEventListener('change',function(){clearTimeout(t);t=setTimeout(save,600);},true);\ndocument.addEventListener('submit',save,true);"
+  },
+  {
+   "name": "Search the same topic elsewhere",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "if(!/(google\\.|duckduckgo\\.com|bing\\.com|startpage\\.com)/.test(location.hostname))return;\nvar q=(new URLSearchParams(location.search)).get('q')||\n (document.querySelector('input[name=\"q\"]')||{}).value||'';\nif(!q)return;\nvar sites=[['YouTube','https://www.youtube.com/results?search_query='],\n ['Reddit','https://www.reddit.com/search/?q='],\n ['Wikipedia','https://en.wikipedia.org/w/index.php?search='],\n ['GitHub','https://github.com/search?q=']];\nvar bar=document.createElement('div');\nbar.style.cssText='background:#141416;color:#fff;padding:10px 14px;font-size:15px;border-bottom:1px solid #3a3a3e';\nvar h='Same search on: ';\nsites.forEach(function(s){h+='<a style=\"color:#0A84FF;margin:0 8px\" href=\"'+s[1]+encodeURIComponent(q)+'\">'+s[0]+'</a>';});\nbar.innerHTML=h;\ndocument.body.insertBefore(bar,document.body.firstChild);"
+  },
+  {
+   "name": "QR code for this page",
+   "pattern": "*",
+   "enabled": true,
+   "trigger": "end",
+   "code": "var b=document.createElement('div'); b.textContent='QR';\nb.style.cssText='position:fixed;left:12px;bottom:100px;background:rgba(20,20,22,.85);color:#fff;padding:10px 14px;border-radius:20px;font-size:14px;z-index:2147483646;border:1px solid #3a3a3e;cursor:pointer';\nb.onclick=function(){var old=document.getElementById('kx-qr'); if(old){old.remove();return;}\n var d=document.createElement('div'); d.id='kx-qr';\n d.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:2147483647;display:flex;flex-direction:column;align-items:center;justify-content:center';\n d.innerHTML='<img style=\"background:#fff;padding:10px;border-radius:12px\" width=\"250\" height=\"250\" src=\"https://api.qrserver.com/v1/create-qr-code/?size=250x250&data='+\n  encodeURIComponent(location.href)+'\">'+\n  '<div style=\"color:#fff;margin-top:14px;font-size:15px;max-width:90%;word-break:break-all;text-align:center\">'+location.href.replace(/</g,'&lt;')+'</div>'+\n  '<button style=\"background:#0A84FF;color:#fff;border:0;border-radius:10px;padding:12px 22px;margin-top:14px;font-size:16px\">Close</button>';\n d.querySelector('button').onclick=function(){d.remove();};\n document.body.appendChild(d);};\ndocument.body.appendChild(b);"
+  }
+ ]
+}

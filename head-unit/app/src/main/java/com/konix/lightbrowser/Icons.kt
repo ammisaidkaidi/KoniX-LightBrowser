@@ -1,0 +1,111 @@
+package com.konix.lightbrowser
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
+
+/**
+ * Icons drawn as bitmaps with Canvas paths — no font glyphs at all.
+ * Achour's head unit lacks the emoji/symbol glyphs the buttons used before
+ * (and its theme hid button text), so font-based "icons" rendered as blank
+ * blocks. A drawn bitmap renders identically on every device.
+ * v1.3.4 refinement: thinner strokes, glyphs optically recentered per icon
+ * and scaled to ~84% of the canvas so they sit smaller and cleaner.
+ */
+object Icons {
+    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC }
+
+    fun get(ctx: Context, kind: Kind, dp: Int = 24): BitmapDrawable {
+        val density = ctx.resources.displayMetrics.density
+        val s = (dp * density).toInt().coerceAtLeast(24)
+        val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 0.052f * s
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val S = s.toFloat()
+        // shrink every glyph toward the centre: smaller, with breathing room
+        c.translate(S / 2, S / 2)
+        c.scale(0.84f, 0.84f)
+        c.translate(-S / 2, -S / 2)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) =
+            c.drawLine(x1 * S, y1 * S, x2 * S, y2 * S, stroke)
+        fun tri(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+            val path = Path()
+            path.moveTo(x1 * S, y1 * S); path.lineTo(x2 * S, y2 * S); path.lineTo(x3 * S, y3 * S)
+            path.close()
+            c.drawPath(path, fill)
+        }
+        when (kind) {
+            Kind.BACK -> { line(0.63f, 0.20f, 0.35f, 0.50f); line(0.35f, 0.50f, 0.63f, 0.80f) }
+            Kind.FWD -> { line(0.37f, 0.20f, 0.65f, 0.50f); line(0.65f, 0.50f, 0.37f, 0.80f) }
+            Kind.RELOAD -> {
+                c.drawArc(RectF(0.26f * S, 0.26f * S, 0.78f * S, 0.78f * S), -80f, 300f, false, stroke)
+                tri(0.71f, 0.19f, 0.45f, 0.17f, 0.57f, 0.36f)
+            }
+            Kind.DOWN -> {
+                line(0.50f, 0.18f, 0.50f, 0.63f)
+                line(0.50f, 0.63f, 0.32f, 0.45f); line(0.50f, 0.63f, 0.68f, 0.45f)
+                line(0.25f, 0.68f, 0.25f, 0.83f); line(0.25f, 0.83f, 0.75f, 0.83f); line(0.75f, 0.83f, 0.75f, 0.68f)
+            }
+            Kind.MENU -> { line(0.28f, 0.33f, 0.72f, 0.33f); line(0.28f, 0.50f, 0.72f, 0.50f); line(0.28f, 0.67f, 0.72f, 0.67f) }
+            Kind.ARROW -> {
+                line(0.20f, 0.50f, 0.76f, 0.50f)
+                line(0.76f, 0.50f, 0.55f, 0.30f); line(0.76f, 0.50f, 0.55f, 0.70f)
+            }
+            Kind.PLUS -> { line(0.50f, 0.28f, 0.50f, 0.72f); line(0.28f, 0.50f, 0.72f, 0.50f) }
+            Kind.MIC -> {
+                c.drawRoundRect(RectF(0.42f * S, 0.13f * S, 0.58f * S, 0.52f * S), 0.08f * S, 0.08f * S, stroke)
+                c.drawArc(RectF(0.31f * S, 0.28f * S, 0.69f * S, 0.68f * S), 0f, 180f, false, stroke)
+                line(0.50f, 0.68f, 0.50f, 0.82f)
+                line(0.36f, 0.86f, 0.64f, 0.86f)
+            }
+            Kind.HOME -> {
+                line(0.19f, 0.51f, 0.50f, 0.23f); line(0.50f, 0.23f, 0.81f, 0.51f)
+                line(0.30f, 0.43f, 0.30f, 0.77f); line(0.30f, 0.77f, 0.70f, 0.77f); line(0.70f, 0.77f, 0.70f, 0.43f)
+                line(0.45f, 0.77f, 0.45f, 0.59f); line(0.45f, 0.59f, 0.55f, 0.59f); line(0.55f, 0.59f, 0.55f, 0.77f)
+            }
+            Kind.MAPS -> {
+                c.drawCircle(0.50f * S, 0.37f * S, 0.17f * S, stroke)
+                c.drawCircle(0.50f * S, 0.37f * S, 0.06f * S, fill)
+                line(0.375f, 0.48f, 0.50f, 0.82f); line(0.625f, 0.48f, 0.50f, 0.82f)
+            }
+            Kind.MUSIC -> {
+                val beam = Path()
+                beam.moveTo(0.36f * S, 0.34f * S); beam.lineTo(0.72f * S, 0.28f * S)
+                beam.lineTo(0.72f * S, 0.38f * S); beam.lineTo(0.36f * S, 0.44f * S); beam.close()
+                c.drawPath(beam, fill)
+                line(0.36f, 0.39f, 0.36f, 0.70f); line(0.72f, 0.33f, 0.72f, 0.64f)
+                c.drawOval(RectF(0.235f * S, 0.635f * S, 0.395f * S, 0.775f * S), fill)
+                c.drawOval(RectF(0.595f * S, 0.575f * S, 0.755f * S, 0.715f * S), fill)
+            }
+            Kind.VIDEO -> {
+                c.drawRoundRect(RectF(0.17f * S, 0.29f * S, 0.83f * S, 0.71f * S), 0.08f * S, 0.08f * S, stroke)
+                tri(0.43f, 0.40f, 0.43f, 0.60f, 0.65f, 0.50f)
+            }
+            Kind.RADIO -> {
+                line(0.52f, 0.51f, 0.78f, 0.22f)
+                c.drawCircle(0.50f * S, 0.56f * S, 0.06f * S, fill)
+                for (r in floatArrayOf(0.16f, 0.27f)) {
+                    val box = RectF((0.50f - r) * S, (0.56f - r) * S, (0.50f + r) * S, (0.56f + r) * S)
+                    c.drawArc(box, -50f, 100f, false, stroke)
+                    c.drawArc(box, 130f, 100f, false, stroke)
+                }
+            }
+        }
+        return BitmapDrawable(ctx.resources, bmp)
+    }
+}

@@ -1,0 +1,7 @@
+*.jks
+*.keystore
+KEYSTORE_INFO.txt
+certificat/
+build_out/
+*.apk
+*.idsig

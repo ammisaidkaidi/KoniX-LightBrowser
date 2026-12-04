@@ -1,0 +1,2290 @@
+package com.konix.lightbrowser
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.res.Configuration
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import android.speech.RecognizerIntent
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.webkit.*
+import android.widget.*
+import java.io.ByteArrayInputStream
+import java.io.File
+
+/**
+ * KoniX Light Browser v1.3 - essentials only, for 2GB RAM arm64 head units (1920x720)
+ * Engine: system Android WebView = Chromium (open source). App itself is <2MB because
+ * it does NOT bundle a second Chromium copy (a bundled build would be ~130MB + ~400MB RAM).
+ * One tab only, no extensions/sync/accounts - by design.
+ * v1.2: multi-connection segmented downloads with pause/resume (Downloader.kt),
+ * downloads screen, third-party cookies, WebView state restore.
+ * v1.3 (user-selected feature set): universal build (no orientation lock),
+ * WebView version check at startup, session restore (last page), editable
+ * quick bar, bookmarks, history (+clear on exit), find in page, desktop/mobile
+ * UA toggle, forced dark mode (WebView API 29+), Lite mode (block images),
+ * ad/tracker blocking, voice search, share/copy link, cache cap, downloads
+ * kept alive by a foreground service (DownloadService.kt).
+ */
+class MainActivity : Activity() {
+    private lateinit var web: WebView
+    private lateinit var urlBar: TextView
+    private lateinit var progBar: ProgressBar
+    private lateinit var prefs: SharedPreferences
+    private lateinit var rootLayout: FrameLayout
+    private var bulbBtn: ImageButton? = null
+    private var semiBtn: ImageButton? = null
+    private lateinit var contentRoot: LinearLayout
+    private lateinit var barView: LinearLayout
+    private lateinit var quickView: LinearLayout
+    private var popupField: EditText? = null
+    private var origUA: String = ""
+    private var lastFind: String = ""
+    private var customView: View? = null
+    private var customCallback: WebChromeClient.CustomViewCallback? = null
+    private val quickBtns = mutableListOf<ImageButton>()
+
+    private val HOME = "https://duckduckgo.com/html/"
+    private val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    private val REQ_VOICE = 4242
+    private val REQ_FILE = 4243
+    private val REQ_LOCATION = 4244
+    private val REQ_IMPORT = 4245
+    private val REQ_STORAGE = 4246
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var barsHidden = false
+    @Volatile private var cachedUA: String? = null
+    private val hideRunnable = Runnable { hideBars() }
+    private var fileUploadCallback: ValueCallback<Array<android.net.Uri>>? = null
+    private var popupWeb: WebView? = null
+    private var popupBridgeRegistered = false
+    private var popupContainer: View? = null
+    private var geoCallback: GeolocationPermissions.Callback? = null
+    private var geoOrigin: String? = null
+    // KoniX Bridge (v1.7.0): JS <-> native bridge, registered per page only
+    // on sites with an enabled user script.
+    private lateinit var bridge: KoniXBridge
+    private var bridgeRegistered = false
+    private var mediaPermRequest: PermissionRequest? = null
+
+    private val quickIcons = arrayOf(Icons.Kind.HOME, Icons.Kind.MAPS, Icons.Kind.MUSIC, Icons.Kind.VIDEO, Icons.Kind.RADIO)
+    private val quickDefaults = arrayOf(
+        "Home" to "https://duckduckgo.com/html/",
+        "Maps" to "https://www.google.com/maps",
+        "Music" to "https://music.youtube.com/",
+        "Video" to "https://m.youtube.com/",
+        "Radio" to "https://radio.garden/"
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        installCrashCatcher()
+        prefs = getSharedPreferences("lb_prefs", MODE_PRIVATE)
+        // v1.6.0 migration: v1.4.0's ScriptsActivity mistakenly wrote scripts
+        // to a "lb" prefs file while the browser reads "lb_prefs" — rescue any
+        // scripts the user created there so they actually run.
+        try {
+            val legacy = getSharedPreferences("lb", MODE_PRIVATE)
+            val oldScripts = legacy.getString("scripts", null)
+            if (oldScripts != null && prefs.getString("scripts", null) == null) {
+                prefs.edit().putString("scripts", oldScripts).apply()
+                legacy.edit().remove("scripts").apply()
+            }
+        } catch (e: Exception) { /* migration is best-effort */ }
+        // KoniX Bridge (v1.7.0): instantiate now; it is registered on the
+        // WebView per navigation, only for sites with an enabled user script.
+        bridge = KoniXBridge(this)
+        DownloadManager.eventListener = { type, task ->
+            if (bridgeRegistered) {
+                val detail = JSONObject()
+                    .put("name", task.fileName)
+                    .put("path", task.doneFile?.absolutePath ?: "")
+                if (type == "error") detail.put("error", task.error ?: "")
+                bridge.fireEvent(if (type == "done") "downloadfinished" else "downloadfailed", detail)
+            }
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        if (Build.VERSION.SDK_INT >= 33) {
+            try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 77) } catch (e: Exception) {}
+        }
+
+        // --- WebView sanity check: the engine is the device's, warn instead of crashing ---
+        try {
+            val pkg = WebView.getCurrentWebViewPackage()
+            if (pkg == null) {
+                Toast.makeText(this, "No WebView provider on this device — browsing may not work", Toast.LENGTH_LONG).show()
+            } else {
+                val major = pkg.versionName?.substringBefore('.')?.toIntOrNull() ?: 0
+                if (major in 1..79) Toast.makeText(this, "Old WebView (${pkg.versionName}) — some sites may fail. Update Android System WebView or Chrome.", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) { /* check is best-effort */ }
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#0B0B0D")) }
+
+        progBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; layoutParams = LinearLayout.LayoutParams(-1, 4)
+            try { progressDrawable?.setTint(Color.parseColor("#0A84FF")) } catch (e: Exception) {}
+        }
+
+        // --- Top bar (v1.3.5 style: near-black, bare line icons, pill address bar,
+        // blue circular Go button — modelled on the reference Achour sent) ---
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(12,10,12,6) }
+        fun navBtn(txt: String, w: Int = 110, action: () -> Unit) = Button(this).apply {
+            text = txt; textSize = 20f; layoutParams = LinearLayout.LayoutParams(w, 72).apply { marginEnd = 6 }
+            konixBtn(this)
+            setOnClickListener { action() }
+        }
+        fun imgBtn(kind: Icons.Kind, w: Int = 64, action: () -> Unit) = ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(w, 64)
+            setBackgroundColor(Color.TRANSPARENT)
+            // v1.8.2: nav icons rolled back to the pre-x2 size at Achour's
+            // request — 22dp bitmaps shown at natural size (CENTER).
+            setImageDrawable(Icons.get(this@MainActivity, kind, 22))
+            scaleType = ImageView.ScaleType.CENTER
+            setOnClickListener { action() }
+        }
+        urlBar = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 64, 1f).apply { marginStart = 6; marginEnd = 6 }
+            textSize = 17f; isSingleLine = true
+            background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
+            setPadding(28, 0, 28, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor("#8E8E93"))
+            text = "Search or address..."
+            setOnClickListener { showUrlOverlay() }
+        }
+        bar.addView(imgBtn(Icons.Kind.BACK) { if (web.canGoBack()) web.goBack() })
+        bar.addView(imgBtn(Icons.Kind.FWD) { if (web.canGoForward()) web.goForward() })
+        bar.addView(imgBtn(Icons.Kind.RELOAD) { web.reload() })
+        bar.addView(urlBar)
+        bar.addView(imgBtn(Icons.Kind.DOWN) { startActivity(Intent(this, DownloadsActivity::class.java)) })
+        bar.addView(imgBtn(Icons.Kind.MENU) { showMenu() })
+        bar.addView(ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(64, 64).apply { marginStart = 8 }
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#0A84FF")) }
+            setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.ARROW, 22))
+            scaleType = ImageView.ScaleType.CENTER
+            setOnClickListener { showUrlOverlay() }
+        })
+
+        // --- Quick bar: editable speed dial (long-press a button to change it) ---
+        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(8,0,8,8) }
+        for (i in quickDefaults.indices) {
+            val b = ImageButton(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 104, 1f).apply { marginEnd = 6 }
+                setBackgroundColor(Color.TRANSPARENT)
+                // v1.8.2: quick icons at exactly 35dp (Achour's spec) —
+                // a 35dp bitmap at natural size (CENTER), so what he asked
+                // for is what is displayed, independent of button size.
+                scaleType = ImageView.ScaleType.CENTER
+                // v1.8.3: extra breathing room above/below the quick icons.
+                setPadding(6, 16, 6, 16)
+                setImageDrawable(Icons.get(this@MainActivity, quickIcons[i], 35))
+                contentDescription = quickLabel(i)
+                setOnClickListener { web.loadUrl(quickUrl(i)) }
+                setOnLongClickListener { editQuick(i); true }
+            }
+            quickBtns.add(b); quick.addView(b)
+        }
+
+        // --- WebView (creation can throw on units with a broken provider) ---
+        try {
+            web = WebView(this)
+        } catch (e: Exception) {
+            setContentView(TextView(this).apply {
+                text = "WebView is not available on this device.\nUpdate or enable Android System WebView / Chrome, then reopen the app."
+                textSize = 20f; setTextColor(Color.WHITE); setPadding(32, 32, 32, 32)
+            })
+            return
+        }
+        web.apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = prefs.getBoolean("click_play", false) // v1.6.0: click-to-play toggle (default: autoplay, as before)
+                loadWithOverviewMode = true
+                useWideViewPort = true
+                builtInZoomControls = true
+                displayZoomControls = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+                setSupportZoom(true)
+                setSupportMultipleWindows(true)              // v1.5.0: popup windows
+                javaScriptCanOpenWindowsAutomatically = true // v1.5.0
+                setGeolocationEnabled(true)                  // v1.5.0: site location
+                if (prefs.getBoolean("desktop_ua", false)) userAgentString = DESKTOP_UA
+                if (prefs.getBoolean("lite_mode", false)) { blockNetworkImage = true; loadsImagesAutomatically = false }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val dark = if (prefs.getBoolean("autonight", false)) isNightNow() else prefs.getBoolean("dark_mode", false)
+                    @Suppress("DEPRECATION") forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+                }
+            }
+            origUA = settings.userAgentString ?: ""
+            webViewClient = object : WebViewClient() {
+                override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(v, url, favicon)
+                    // Cache the UA on the UI thread for the image queue
+                    // (v1.8.10) — the intercept thread must not touch
+                    // WebView settings.
+                    try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
+                    if (url != null) {
+                        updateBridgeFor(url)
+                        // Shim early too (v1.7.3) so "start" scripts can use
+                        // the kx.* promise API, not just raw window.KoniX.
+                        if (bridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
+                        runEarlyScripts(web, url)
+                    }
+                }
+                override fun onPageFinished(v: WebView?, url: String?) {
+                    super.onPageFinished(v, url)
+                    if (url != null) {
+                        updateBridgeFor(url)
+                        updateUrlDisplay(url)
+                        if (!prefs.getBoolean("private_mode", false)) {
+                            prefs.edit().putString("last_url", url).apply()
+                        }
+                        recordHistory(url, v?.title)
+                        if (bridgeRegistered) {
+                            try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { }
+                        }
+                        runUserScripts(web, url)
+                        scheduleHide()
+                    }
+                }
+                override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
+                    val url = r?.url?.toString() ?: return false
+                    // Per-site desktop/mobile memory (v1.6.0): apply the UA for
+                    // the target host before the main-frame load commits.
+                    if (r.isForMainFrame) {
+                        val h = r.url?.host
+                        if (h != null && v != null) {
+                            val want = if (effectiveDesktop(h)) DESKTOP_UA else origUA
+                            if (v.settings.userAgentString != want) v.settings.userAgentString = want
+                        }
+                    }
+                    return handleExternalLink(url)
+                }
+                override fun shouldInterceptRequest(v: WebView?, r: WebResourceRequest?): WebResourceResponse? =
+                    this@MainActivity.interceptFor(v, r)
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(v: WebView?, p: Int) { this@MainActivity.progBar.progress = p; this@MainActivity.progBar.visibility = if (p >= 100) View.GONE else View.VISIBLE }
+                // Popup windows (v1.5.0)
+                override fun onCreateWindow(v: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+                    if (resultMsg == null) return false
+                    this@MainActivity.openPopup(resultMsg)
+                    return true
+                }
+                // Geolocation (v1.5.0)
+                override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+                    this@MainActivity.onGeoPrompt(origin, callback)
+                }
+                // In-page camera/microphone (v1.7.0 — sites using getUserMedia)
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    this@MainActivity.onMediaPermRequest(request)
+                }
+                // Script error capture (v1.7.2): wrapped scripts report
+                // failures as KONIXERR::<tag>::<message> console errors.
+                override fun onConsoleMessage(cm: ConsoleMessage?): Boolean =
+                    this@MainActivity.onScriptConsole(cm)
+                // File upload (v1.5.0)
+                override fun onShowFileChooser(wv: WebView?, cb: ValueCallback<Array<android.net.Uri>>?, params: FileChooserParams?): Boolean {
+                    this@MainActivity.openFileChooser(cb, params)
+                    return true
+                }
+                override fun onShowCustomView(view: View?, cb: CustomViewCallback?) { // HTML5 fullscreen video
+                    if (view == null || customView != null) { cb?.onCustomViewHidden(); return }
+                    customView = view; customCallback = cb
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    val frame = FrameLayout(this@MainActivity); frame.addView(view)
+                    setContentView(frame)
+                }
+                override fun onHideCustomView() {
+                    if (customView == null) return
+                    setContentView(rootLayout)
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    customCallback?.onCustomViewHidden()
+                    customView = null; customCallback = null
+                    this@MainActivity.showBars()
+                }
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cookie = CookieManager.getInstance().getCookie(url)
+                DownloadManager.enqueue(this@MainActivity, url, name, cookie, userAgent)
+                DownloadService.ensure(this@MainActivity)
+                Toast.makeText(this@MainActivity, "Downloading $name — multi-connection", Toast.LENGTH_LONG).show()
+            }
+            setFindListener { _, numberOfMatches, isDoneCounting ->
+                if (isDoneCounting && numberOfMatches > 0)
+                    Toast.makeText(this@MainActivity, "$numberOfMatches matches", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        // Auto-hide bars (v1.6.0): touching the page restarts the hide timer;
+        // touching while the bars are hidden brings them back.
+        web.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
+                // Landscape (v1.8.7): the page is full-screen and the bars
+                // are summoned by the half-circle handle only — a page
+                // touch must not pop them up. Portrait keeps tap-to-show.
+                if (barsHidden) {
+                    if (resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) showBars()
+                } else scheduleHide()
+            }
+            false
+        }
+        // Long-press menus (v1.6.0): links and images
+        web.setOnLongClickListener {
+            val hr = web.hitTestResult
+            val extra = hr.extra
+            when (hr.type) {
+                WebView.HitTestResult.IMAGE_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ->
+                    if (extra != null) { showImageMenu(extra); true } else false
+                WebView.HitTestResult.SRC_ANCHOR_TYPE ->
+                    if (extra != null) { showLinkMenu(extra); true } else false
+                else -> false
+            }
+        }
+
+        contentRoot = root; barView = bar; quickView = quick
+        arrangeLayout()
+        // FrameLayout wrapper so the URL overlay can float above everything
+        val frame = FrameLayout(this)
+        frame.addView(root)
+        rootLayout = frame
+        setContentView(frame)
+
+        // Floating bulb (v1.4.0): semi-transparent circle at the right-middle
+        // edge; tap opens the menu. Lives in the app's own window (no overlay
+        // permission needed) and disappears during fullscreen video.
+        bulbBtn = ImageButton(this).apply {
+            setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.MENU, 44))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(150, 38, 38, 43))
+            }
+            alpha = 0.85f
+            setPadding(8, 8, 8, 8)
+            layoutParams = FrameLayout.LayoutParams(64, 64, Gravity.END or Gravity.CENTER_VERTICAL)
+                .apply { marginEnd = 10 }
+            visibility = if (prefs.getBoolean("bulb_on", true)) View.VISIBLE else View.GONE
+            setOnClickListener { if (barsHidden) showBars() else showMenu() }
+        }
+        frame.addView(bulbBtn)
+        updateBulbTint()
+
+        // Landscape summon handle (v1.8.7, Achour's design): a blue
+        // half-circle at the bottom-centre edge with three white dots.
+        // Tap toggles the floating bars; long-press opens the menu.
+        // Landscape only — arrangeLayout() shows/hides it.
+        semiBtn = ImageButton(this).apply {
+            layoutParams = FrameLayout.LayoutParams(96, 48,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0A84FF"))
+                cornerRadii = floatArrayOf(48f, 48f, 48f, 48f, 0f, 0f, 0f, 0f)
+            }
+            setImageBitmap(threeDotsBitmap())
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = "Show bars / menu"
+            visibility = View.GONE
+            setOnClickListener { if (barsHidden) showBars() else hideBars() }
+            setOnLongClickListener { showMenu(); true }
+        }
+        frame.addView(semiBtn)
+        // Second pass now that the frame (and the handle) exist: in
+        // landscape this moves the bars out of the layout into overlays.
+        arrangeLayout()
+
+        // v1.8.4: ask once for the battery-optimization exemption so the
+        // app (and its downloads) can keep running in the background.
+        if (!prefs.getBoolean("perm_battery_asked", false)) {
+            prefs.edit().putBoolean("perm_battery_asked", true).apply()
+            askBattery()
+        }
+
+        showCrashIfAny()
+
+        // --- First load: restored state > incoming link > last session page > home ---
+        when {
+            savedInstanceState != null -> web.restoreState(savedInstanceState)
+            intent?.data != null -> web.loadUrl(intent.data.toString())
+            prefs.getString("last_url", null) != null -> web.loadUrl(prefs.getString("last_url", null)!!)
+            else -> web.loadUrl(startPage())
+        }
+
+        // Cache cap: keep the app cache under ~60MB on small-storage units
+        Thread { trimCache() }.start()
+        applyBrightness()
+        scheduleHide()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        val d = intent?.data
+        if (d != null && ::web.isInitialized) web.loadUrl(d.toString())
+    }
+
+    // ---------- orientation layouts (v1.3.8) ----------
+    // Portrait: current layout (bar on top, quick row under it).
+    // Landscape: bar moves to the BOTTOM, quick shortcuts become a vertical
+    // rail on the RIGHT, WebView fills the rest. The same views are simply
+    // re-parented, so the page never reloads on rotation.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::web.isInitialized && ::contentRoot.isInitialized) arrangeLayout()
+    }
+
+    /** Crash catcher (v1.8.10, diagnostic): records the stack trace of
+     *  any uncaught exception to konix_crash.txt in the download folder
+     *  before the process dies, so a crash on the head unit — where no
+     *  logcat is reachable — still tells us exactly where it happened.
+     *  The next launch shows the trace in a dialog. */
+    private fun crashFile(): java.io.File =
+        java.io.File(DownloadManager.downloadDir(this), "konix_crash.txt")
+
+    private fun installCrashCatcher() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                crashFile().writeText(
+                    "KoniX Light Browser crash\n" +
+                    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(java.util.Date()) +
+                    "\nThread: ${t.name}\n\n$sw")
+            } catch (ignored: Exception) { }
+            if (prev != null) prev.uncaughtException(t, e)
+            else kotlin.system.exitProcess(1)
+        }
+    }
+
+    private fun showCrashIfAny() {
+        try {
+            val f = crashFile()
+            if (!f.exists()) return
+            val text = f.readText().take(6000)
+            if (text.isBlank()) return
+            val tv = TextView(this).apply {
+                setText(text); textSize = 12f; setTextColor(Color.WHITE)
+                setPadding(24, 16, 24, 16)
+                movementMethod = android.text.method.ScrollingMovementMethod.getInstance()
+            }
+            val sv = android.widget.ScrollView(this).apply { addView(tv) }
+            AlertDialog.Builder(this)
+                .setTitle("Last crash — please tell Koda")
+                .setView(sv)
+                .setPositiveButton("Copy") { _, _ ->
+                    (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("crash", text))
+                    Toast.makeText(this, "Crash report copied", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Delete & close") { _, _ -> try { f.delete() } catch (e: Exception) { } }
+                .show()
+        } catch (e: Exception) { /* the reporter must never crash the app */ }
+    }
+
+    /** Three white dots for the half-circle handle, drawn as a bitmap
+     *  (the head unit's font cannot be trusted with bullet glyphs). */
+    private fun threeDotsBitmap(): android.graphics.Bitmap {
+        val bmp = android.graphics.Bitmap.createBitmap(76, 24, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        for (cx in listOf(14f, 38f, 62f)) c.drawCircle(cx, 12f, 7f, p)
+        return bmp
+    }
+
+    private fun arrangeLayout() {
+        val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        listOf(barView, quickView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        contentRoot.removeAllViews()
+        barView.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        progBar.layoutParams = LinearLayout.LayoutParams(-1, 4)
+        web.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        if (land) {
+            // v1.8.7 (Achour's design): the WebView is full-screen and
+            // the bars FLOAT over the page as overlays in the frame, so
+            // showing/hiding them never resizes the page (no reflow).
+            quickView.orientation = LinearLayout.VERTICAL
+            quickView.setPadding(0, 16, 0, 16)
+            for (b in quickBtns) {
+                b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = 6 }
+            }
+            contentRoot.addView(progBar)
+            contentRoot.addView(web)
+            if (::rootLayout.isInitialized) {
+                quickView.layoutParams = FrameLayout.LayoutParams(116, -1, Gravity.LEFT)
+                barView.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+                // Solid black backing (v1.8.8, Achour's choice): as
+                // overlays the bars no longer sit on the root's black,
+                // so they carry the same #0B0B0D themselves.
+                barView.setBackgroundColor(Color.parseColor("#0B0B0D"))
+                quickView.setBackgroundColor(Color.parseColor("#0B0B0D"))
+                rootLayout.addView(quickView)
+                rootLayout.addView(barView)
+                semiBtn?.bringToFront()
+            } else {
+                // First pass during onCreate, before the frame exists:
+                // park the bars in the root; arrangeLayout() runs again
+                // right after the frame is built and moves them out.
+                quickView.layoutParams = LinearLayout.LayoutParams(116, -1)
+                contentRoot.addView(quickView)
+                contentRoot.addView(barView)
+            }
+        } else {
+            // Portrait: the bars sit on the root's #0B0B0D again, so
+            // their own backing comes off (v1.8.8).
+            barView.setBackgroundColor(Color.TRANSPARENT)
+            quickView.setBackgroundColor(Color.TRANSPARENT)
+            quickView.orientation = LinearLayout.HORIZONTAL
+            quickView.setPadding(8, 0, 8, 8)
+            quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
+            for (b in quickBtns) {
+                b.layoutParams = LinearLayout.LayoutParams(0, 104, 1f).apply { marginEnd = 6 }
+            }
+            contentRoot.addView(barView)
+            contentRoot.addView(quickView)
+            contentRoot.addView(progBar)
+            contentRoot.addView(web)
+        }
+        // Chrome handles: the half-circle rules landscape; the bulb
+        // yields to it there and keeps portrait.
+        semiBtn?.visibility = if (land) View.VISIBLE else View.GONE
+        bulbBtn?.visibility = when {
+            land -> View.GONE
+            prefs.getBoolean("bulb_on", true) -> View.VISIBLE
+            else -> View.GONE
+        }
+    }
+
+    // ---------- quick bar ----------
+    private fun quickLabel(i: Int): String = prefs.getString("q_label_$i", null) ?: quickDefaults[i].first
+    private fun quickUrl(i: Int): String {
+        prefs.getString("q_url_$i", null)?.let { return it }
+        if (i == 0) prefs.getString("start_page", null)?.takeIf { it.isNotBlank() }?.let { return it }
+        return quickDefaults[i].second
+    }
+
+    private fun editQuick(i: Int) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 4) }
+        val labelIn = EditText(this).apply { setText(quickLabel(i)); hint = "Label" }
+        val urlIn = EditText(this).apply { setText(quickUrl(i)); hint = "https://…" }
+        box.addView(labelIn); box.addView(urlIn)
+        AlertDialog.Builder(this)
+            .setTitle("Edit shortcut ${i + 1} (long-press again to change)")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val u = urlIn.text.toString().trim()
+                prefs.edit()
+                    .putString("q_label_$i", labelIn.text.toString().trim().ifEmpty { quickDefaults[i].first })
+                    .putString("q_url_$i", if (u.startsWith("http")) u else "https://$u")
+                    .apply()
+            }
+            .setNeutralButton("Reset") { _, _ ->
+                prefs.edit().remove("q_label_$i").remove("q_url_$i").apply()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- bookmarks & history (stored as title<TAB>url lines) ----------
+    private fun loadEntries(key: String): MutableList<Pair<String, String>> {
+        val raw = prefs.getString(key, "") ?: ""
+        val out = mutableListOf<Pair<String, String>>()
+        for (line in raw.split("\n")) {
+            if (line.isBlank()) continue
+            val t = line.substringBefore('\t'); val u = line.substringAfter('\t', "")
+            if (u.isNotEmpty()) out.add(t to u)
+        }
+        return out
+    }
+
+    private fun saveEntries(key: String, list: List<Pair<String, String>>) {
+        prefs.edit().putString(key, list.joinToString("\n") { "${it.first.replace('\t', ' ')}\t${it.second}" }).apply()
+    }
+
+    private fun recordHistory(url: String, title: String?) {
+        if (prefs.getBoolean("private_mode", false)) return // v1.6.0: private mode records nothing
+        if (url.startsWith("about:") || url == HOME) return
+        val list = loadEntries("history")
+        if (list.firstOrNull()?.second == url) return
+        list.removeAll { it.second == url }
+        list.add(0, (title?.takeIf { it.isNotBlank() } ?: url) to url)
+        while (list.size > 100) list.removeAt(list.size - 1)
+        saveEntries("history", list)
+    }
+
+    private fun showBookmarks() {
+        val list = loadEntries("bookmarks")
+        if (list.isEmpty()) { Toast.makeText(this, "No bookmarks yet — menu → Add bookmark", Toast.LENGTH_SHORT).show(); return }
+        AlertDialog.Builder(this)
+            .setTitle("Bookmarks")
+            .setItems(list.map { it.first }.toTypedArray()) { _, which -> web.loadUrl(list[which].second) }
+            .setNeutralButton("Delete…") { _, _ ->
+                AlertDialog.Builder(this).setTitle("Tap a bookmark to delete it")
+                    .setItems(list.map { it.first }.toTypedArray()) { _, which ->
+                        list.removeAt(which); saveEntries("bookmarks", list)
+                        Toast.makeText(this, "Bookmark deleted", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showHistory() {
+        val list = loadEntries("history")
+        if (list.isEmpty()) { Toast.makeText(this, "No history yet", Toast.LENGTH_SHORT).show(); return }
+        originsByHost { usage ->
+            val labels = list.map { (title, url) ->
+                val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+                val u = host?.let { usage[it] } ?: 0
+                if (u > 0) "$title  ·  storage ${fmtSize(u)}" else title
+            }
+            AlertDialog.Builder(this)
+                .setTitle("History — total cache ${fmtSize(totalCacheBytes())}")
+                .setItems(labels.toTypedArray()) { _, which -> web.loadUrl(list[which].second) }
+                .setNeutralButton("Clear all") { _, _ ->
+                    prefs.edit().remove("history").apply()
+                    Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+    }
+
+    /** Per-site AdBlock switch (v1.8.4): pref adblock_off_<host>, set
+     *  from the menu's "AdBlock for this site" item. */
+    private fun adBlockOffFor(wv: WebView?): Boolean {
+        val h = try { android.net.Uri.parse(wv?.url ?: "").host } catch (e: Exception) { null }
+            ?: return false
+        return prefs.getBoolean("adblock_off_$h", false)
+    }
+
+    /** Shared request interception (main window + popups): script plugin
+     *  filter/cache rules first, then the built-in ad blocklist (unless
+     *  the user switched AdBlock off for this page's site). */
+    private fun interceptFor(wv: WebView?, r: WebResourceRequest?): WebResourceResponse? {
+        if (r != null && !r.isForMainFrame) {
+            val host = r.url?.host
+            val u = r.url?.toString()
+            if (u != null) {
+                if (KxPlugins.isBlocked(prefs, u, host)) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                KxPlugins.intercept(this, prefs, r)?.let { return it }
+                // Image queue (v1.8.9, plug-in module): at most 4
+                // image downloads at a time; the rest wait their turn
+                // instead of slamming the unit all at once. Hardened in
+                // v1.8.10: the UA comes from a UI-thread-cached field
+                // (never wv.settings on this background thread) and the
+                // call is wrapped so nothing here can escape into the
+                // WebView's callback machinery.
+                if (ImageQueue.enabled(prefs)) {
+                    try {
+                        ImageQueue.fetch(this, r, cachedUA)?.let { return it }
+                    } catch (e: Exception) { /* fall through to normal loading */ }
+                }
+            }
+            if (host != null && AdBlock.isBlocked(host) && !adBlockOffFor(wv)) {
+                AdBlock.blocked++
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            }
+        }
+        return null
+    }
+
+    /** Shared console handler: stores wrapped scripts' KONIXERR reports. */
+    private fun onScriptConsole(cm: ConsoleMessage?): Boolean {
+        val m = cm?.message() ?: return false
+        if (!m.startsWith("KONIXERR::")) return false
+        try {
+            val rest = m.removePrefix("KONIXERR::")
+            val tag = rest.substringBefore("::")
+            val msg = rest.substringAfter("::", "")
+            val s = Scripts.load(prefs).firstOrNull {
+                it.name.replace(Regex("[^A-Za-z0-9_.-]"), "_") == tag
+            }
+            if (s != null) prefs.edit().putString("scripterr_" + s.name, msg.take(300)).apply()
+        } catch (e: Exception) { /* reporting is best-effort */ }
+        return true
+    }
+
+    // ---------- user scripts (v1.4.0; triggers v1.7.1) ----------
+    private fun evalScript(wv: WebView, code: String) {
+        try { wv.evaluateJavascript(code, null) }
+        catch (e: Exception) { /* a bad script must never break the page */ }
+    }
+
+    /** Error reporting (v1.7.2): script code runs inside a try/catch that
+     *  reports failures through console.error with a KONIXERR tag, which
+     *  onConsoleMessage stores per script for the manager to display. */
+    private fun errTag(s: UserScript): String =
+        s.name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+
+    private fun errCatch(s: UserScript): String =
+        "catch(e){ console.error('KONIXERR::" + errTag(s) + "::' + (e && e.message ? e.message : e)); }"
+
+    /** Scripts run as FUNCTIONS (v1.7.3): (function(arg){ code })(data).
+     *  arg carries the trigger's event data:
+     *   - end/start/first/runnow: {trigger, url, host}
+     *   - click/clickall: + {x, y, target:{tag,id,cls,text,href,src}}
+     *   - error: + {message, file, line, col}
+     *   - fetch: + {url (the request), method, page} */
+    private fun baseArg(s: UserScript, url: String): String {
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        return JSONObject()
+            .put("trigger", s.trigger)
+            .put("url", url)
+            .put("host", host ?: "")
+            .toString()
+    }
+
+    private fun fnOf(s: UserScript): String = "(function(arg){\n" + s.code + "\n})"
+
+    private fun wrapped(s: UserScript, url: String): String =
+        "try {\n" + fnOf(s) + "(" + baseArg(s, url) + ");\n} " + errCatch(s)
+
+    private fun runUserScripts(wv: WebView, url: String) {
+        if (prefs.getBoolean("scripts_global_off", false)) return
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        for (s in Scripts.load(prefs)) {
+            if (!s.enabled || s.code.isBlank()) continue
+            if (!Scripts.matches(s.pattern, url, host)) continue
+            when (s.trigger) {
+                "end" -> evalScript(wv, wrapped(s, url))
+                "first" -> {
+                    // Once per site, ever (persisted flag per script + host).
+                    val key = "scriptonce_" + s.name + "_" + (host ?: "")
+                    if (!prefs.getBoolean(key, false)) {
+                        prefs.edit().putBoolean(key, true).apply()
+                        evalScript(wv, wrapped(s, url))
+                    }
+                }
+                "click" -> evalScript(wv, clickHook(s, once = true))
+                "clickall" -> evalScript(wv, clickHook(s, once = false))
+                "fetch" -> evalScript(wv, fetchHook(s))
+                // "start" and "error" are installed from onPageStarted.
+                else -> evalScript(wv, wrapped(s, url))
+            }
+        }
+    }
+
+    /** Arm a click listener; the script function receives the click data
+     *  (coordinates + target element summary) as its arg. */
+    private fun clickHook(s: UserScript, once: Boolean): String {
+        val opts = if (once) ", { once: true }" else ""
+        return "document.addEventListener('click', function(ev){ try { " +
+            "var t = ev.target || {}; " +
+            "var a = {trigger: '" + (if (once) "click" else "clickall") + "', url: location.href, host: location.host, " +
+            "x: ev.clientX, y: ev.clientY, target: {tag: t.tagName || '', id: t.id || '', " +
+            "cls: String(t.className || ''), text: (t.innerText || t.textContent || '').slice(0, 80), " +
+            "href: t.href || '', src: t.src || ''}}; " +
+            fnOf(s) + "(a); } " + errCatch(s) + " }" + opts + ");"
+    }
+
+    /** Wrap the code so it runs on the page's first fetch/XHR after load;
+     *  arg carries the request URL and method. */
+    private fun fetchHook(s: UserScript): String {
+        val flag = "__kxF_" + Integer.toHexString(s.code.hashCode())
+        return "(function(){\n" +
+            "  if (window['$flag']) return; window['$flag'] = true;\n" +
+            "  var fired = false;\n" +
+            "  var fire = function(a){ try {\n" + fnOf(s) + "(a);\n} " + errCatch(s) + " };\n" +
+            "  var once = function(u, m){ if (fired) return; fired = true; " +
+            "fire({trigger: 'fetch', url: u || location.href, host: location.host, method: m || 'GET', page: location.href}); };\n" +
+            "  if (window.fetch) { var of = window.fetch; window.fetch = function(input, init){ " +
+            "var u = (typeof input === 'string') ? input : ((input && input.url) || ''); " +
+            "var m = (init && init.method) || (input && input.method) || 'GET'; once(u, m); " +
+            "return of.apply(this, arguments); }; }\n" +
+            "  var oo = XMLHttpRequest.prototype.open;\n" +
+            "  XMLHttpRequest.prototype.open = function(m, u){ once(u, m); return oo.apply(this, arguments); };\n" +
+            "})();"
+    }
+
+    /** Scripts that must be in place before the page renders or errors:
+     *  "start" runs immediately, "error" arms an error listener. Called
+     *  from onPageStarted. */
+    private fun runEarlyScripts(wv: WebView, url: String) {
+        if (prefs.getBoolean("scripts_global_off", false)) return
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        for (s in Scripts.load(prefs)) {
+            if (!s.enabled || s.code.isBlank()) continue
+            if (!Scripts.matches(s.pattern, url, host)) continue
+            when (s.trigger) {
+                "start" -> evalScript(wv, wrapped(s, url))
+                "error" -> evalScript(wv,
+                    "window.addEventListener('error', function(ev){ try { " +
+                        "var a = {trigger: 'error', url: location.href, host: location.host, " +
+                        "message: ev.message || '', file: ev.filename || '', line: ev.lineno || 0, col: ev.colno || 0}; " +
+                        fnOf(s) + "(a); } " + errCatch(s) + " }, { once: true, capture: true });")
+            }
+        }
+    }
+
+    // ---------- KoniX Bridge plumbing (v1.7.0; popup support v1.7.4) ----------
+    /** The bridge exists ONLY on pages whose site has an enabled user
+     *  script; everywhere else window.KoniX is removed and never appears. */
+    private fun bridgeActiveFor(url: String): Boolean {
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        bridge.pageHost = host
+        bridge.currentUrl = url
+        return try {
+            !prefs.getBoolean("scripts_global_off", false) &&
+                Scripts.load(prefs).any { it.enabled && it.code.isNotBlank() && Scripts.matches(it.pattern, url, host) }
+        } catch (e: Exception) { false }
+    }
+
+    private fun updateBridgeFor(url: String) {
+        if (!::bridge.isInitialized || !::web.isInitialized) return
+        val active = bridgeActiveFor(url)
+        try {
+            if (active && !bridgeRegistered) { web.addJavascriptInterface(bridge, "KoniX"); bridgeRegistered = true }
+            else if (!active && bridgeRegistered) { web.removeJavascriptInterface("KoniX"); bridgeRegistered = false }
+        } catch (e: Exception) { /* bridge registration is best-effort */ }
+    }
+
+    private fun updatePopupBridgeFor(url: String) {
+        if (!::bridge.isInitialized) return
+        val popup = popupWeb ?: return
+        val active = bridgeActiveFor(url)
+        try {
+            if (active && !popupBridgeRegistered) { popup.addJavascriptInterface(bridge, "KoniX"); popupBridgeRegistered = true }
+            else if (!active && popupBridgeRegistered) { popup.removeJavascriptInterface("KoniX"); popupBridgeRegistered = false }
+        } catch (e: Exception) { /* best-effort */ }
+    }
+
+    /** Bridge calls and events always target the VISIBLE WebView: the
+     *  popup while one is open, otherwise the main window. */
+    fun kxEval(js: String) {
+        val w = kxWeb() ?: return
+        try { w.evaluateJavascript(js, null) } catch (e: Exception) { }
+    }
+
+    fun kxWeb(): WebView? = popupWeb ?: if (::web.isInitialized) web else null
+
+    fun kxIsDark(): Boolean =
+        if (prefs.getBoolean("autonight", false)) isNightNow() else prefs.getBoolean("dark_mode", false)
+
+    /** In-page camera/mic requests (getUserMedia): granted only when the
+     *  matching Android permission is granted to the app itself. */
+    private fun onMediaPermRequest(request: PermissionRequest) {
+        val needed = mutableListOf<String>()
+        for (r in request.resources) {
+            when (r) {
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                    if (checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        needed.add(android.Manifest.permission.CAMERA)
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                    if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED)
+                        needed.add(android.Manifest.permission.RECORD_AUDIO)
+                else -> { request.deny(); return }
+            }
+        }
+        if (needed.isEmpty()) { request.grant(request.resources); return }
+        mediaPermRequest = request
+        try { requestPermissions(needed.toTypedArray(), KoniXBridge.REQ_MEDIA_PERM) }
+        catch (e: Exception) { mediaPermRequest = null; request.deny() }
+    }
+
+    // ---------- site storage & cache sizes (v1.4.0) ----------
+    // WebView exposes per-origin WEB STORAGE usage (WebStorage.Origin), but
+    // its HTTP cache is ONE shared pool — per-site cache sizes do not exist in
+    // any public API, so these views show real per-site storage plus the
+    // TOTAL cache of the whole app.
+    private fun fmtSize(n: Long): String = when {
+        n < 1024 -> "$n B"
+        n < 1024 * 1024 -> "${n / 1024} KB"
+        else -> String.format("%.1f MB", n / 1048576.0)
+    }
+
+    private fun dirSizeOf(f: File): Long = when {
+        !f.exists() -> 0
+        f.isFile -> f.length()
+        else -> f.listFiles()?.sumOf { dirSizeOf(it) } ?: 0
+    }
+
+    private fun totalCacheBytes(): Long =
+        dirSizeOf(cacheDir) + dirSizeOf(codeCacheDir) + dirSizeOf(File(applicationInfo.dataDir, "app_webview"))
+
+    private fun originsByHost(cb: (Map<String, Long>) -> Unit) {
+        // NOTE: this SDK's android.jar declares getOrigins with a raw Map, so
+        // keys/values arrive as Any? and are cast defensively.
+        WebStorage.getInstance().getOrigins { map ->
+            val out = mutableMapOf<String, Long>()
+            map?.forEach { (k, v) ->
+                val origin = k as? String ?: return@forEach
+                val o = v as? WebStorage.Origin ?: return@forEach
+                val host = try { android.net.Uri.parse(origin).host } catch (e: Exception) { null }
+                if (host != null) {
+                    val u = try { o.usage } catch (e: Exception) { 0L }
+                    if (u > 0) out[host] = (out[host] ?: 0) + u
+                }
+            }
+            runOnUiThread { cb(out) }
+        }
+    }
+
+    private fun showSiteData() {
+        WebStorage.getInstance().getOrigins { map ->
+            val entries = mutableListOf<Pair<String, WebStorage.Origin>>()
+            map?.forEach { (k, v) ->
+                val origin = k as? String ?: return@forEach
+                val o = v as? WebStorage.Origin ?: return@forEach
+                entries.add(origin to o)
+            }
+            entries.sortByDescending { try { it.second.usage } catch (e: Exception) { 0L } }
+            runOnUiThread {
+                    if (entries.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "No site storage yet — total cache ${fmtSize(totalCacheBytes())}", Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    val labels = entries.map { (origin, o) ->
+                        "$origin — ${fmtSize(try { o.usage } catch (e: Exception) { 0L })}"
+                    }
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Site storage — total cache ${fmtSize(totalCacheBytes())}")
+                        .setItems(labels.toTypedArray()) { _, which ->
+                            val origin = entries[which].first
+                            AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Delete storage for $origin?")
+                                .setMessage("Local storage and databases of this site will be removed. It may log you out of the site.")
+                                .setPositiveButton("Delete") { _, _ ->
+                                    WebStorage.getInstance().deleteOrigin(origin)
+                                    Toast.makeText(this@MainActivity, "Storage deleted for $origin", Toast.LENGTH_SHORT).show()
+                                }
+                                .setNegativeButton("Cancel", null).show()
+                        }
+                        .setNeutralButton("Clear cache") { _, _ ->
+                            web.clearCache(true)
+                            Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
+        }
+    }
+
+    // ---------- per-site cookie backup / restore (v1.3.2) ----------
+    // Our own WebView cookies only — Chrome's store is sandboxed + encrypted
+    // and unreachable for any normal app. Saved per host in prefs; restore
+    // re-sets them as session cookies (the public CookieManager API does not
+    // expose expiry/attributes), then flushes them to disk.
+    private fun cookieHosts(): List<String> =
+        prefs.all.keys.filter { it.startsWith("cookies_") }.map { it.removePrefix("cookies_") }.sorted()
+
+    private fun saveCookies() {
+        val url = web.url
+        val host = url?.let { android.net.Uri.parse(it).host }
+        if (url == null || host == null) {
+            Toast.makeText(this, "Open the site first, then save its cookies", Toast.LENGTH_SHORT).show(); return
+        }
+        val raw = CookieManager.getInstance().getCookie(url)
+        if (raw.isNullOrBlank()) {
+            Toast.makeText(this, "No cookies on $host yet — log in first", Toast.LENGTH_SHORT).show(); return
+        }
+        prefs.edit().putString("cookies_$host", raw).apply()
+        Toast.makeText(this, "Cookies saved for $host (${raw.split(';').size} cookies)", Toast.LENGTH_LONG).show()
+    }
+
+    private fun applyCookies(host: String, raw: String) {
+        val cm = CookieManager.getInstance()
+        val base = "https://$host/"
+        for (pair in raw.split(';')) {
+            val p = pair.trim()
+            if (p.isNotEmpty()) cm.setCookie(base, "$p; path=/")
+        }
+        cm.flush()
+    }
+
+    private fun restoreCookies() {
+        val host = web.url?.let { android.net.Uri.parse(it).host }
+        val savedHere = host?.let { prefs.getString("cookies_$it", null) }
+        if (host != null && savedHere != null) {
+            applyCookies(host, savedHere)
+            Toast.makeText(this, "Cookies restored for $host — reloading", Toast.LENGTH_SHORT).show()
+            web.reload()
+            return
+        }
+        val hosts = cookieHosts()
+        if (hosts.isEmpty()) {
+            Toast.makeText(this, "No saved cookies yet — open a site and use Save cookies first", Toast.LENGTH_LONG).show(); return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Restore cookies for which site?")
+            .setItems(hosts.toTypedArray()) { _, which ->
+                val h = hosts[which]
+                applyCookies(h, prefs.getString("cookies_$h", "") ?: "")
+                Toast.makeText(this, "Cookies restored for $h", Toast.LENGTH_SHORT).show()
+                web.loadUrl("https://$h/")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- menu ----------
+    private fun onOff(k: String) = if (prefs.getBoolean(k, false)) "ON" else "OFF"
+    private fun onOffDefault(k: String) = if (prefs.getBoolean(k, true)) "ON" else "OFF"
+
+    /** Grouped menu renderer (v1.8.4): sections separated by divider
+     *  lines — AlertDialog.setItems cannot draw separators, so the menu
+     *  is a custom view. Tapping an item closes the dialog, then runs it. */
+    private fun showGroupedMenu(title: String, groups: List<List<Pair<String, () -> Unit>>>) {
+        val dlg = AlertDialog.Builder(this).create()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#141416"))
+            setPadding(8, 8, 8, 8)
+        }
+        groups.forEachIndexed { gi, group ->
+            if (gi > 0) col.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#3A3A3E"))
+                layoutParams = LinearLayout.LayoutParams(-1, 2).apply { topMargin = 8; bottomMargin = 8 }
+            })
+            for ((label, action) in group) {
+                col.addView(TextView(this).apply {
+                    text = label; textSize = 17f
+                    setTextColor(Color.parseColor("#EDEDF2"))
+                    setPadding(20, 16, 20, 16)
+                    setOnClickListener { dlg.dismiss(); action() }
+                })
+            }
+        }
+        dlg.setTitle(title)
+        dlg.setView(ScrollView(this).apply { addView(col) })
+        dlg.setButton(AlertDialog.BUTTON_NEGATIVE, "Close") { _, _ -> }
+        dlg.show()
+    }
+
+    private fun showMenu() {
+        val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
+        val adOff = host != null && prefs.getBoolean("adblock_off_$host", false)
+        showGroupedMenu("Menu \u2014 ${AdBlock.blocked} ads/trackers blocked", listOf(
+            listOf(
+                "Add bookmark" to {
+                    val url = web.url
+                    if (url != null) {
+                        val list = loadEntries("bookmarks")
+                        list.removeAll { it.second == url }
+                        list.add(0, (web.title?.takeIf { it.isNotBlank() } ?: url) to url)
+                        saveEntries("bookmarks", list)
+                        Toast.makeText(this, "Bookmarked", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                "Bookmarks" to { showBookmarks() },
+                "History" to { showHistory() },
+                "Find in page" to { showFind() },
+                "Translate page" to { translatePage() },
+                "Share page" to {
+                    val url = web.url
+                    if (url != null) {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url)
+                        }
+                        startActivity(Intent.createChooser(send, "Share page"))
+                    }
+                },
+                "Copy link" to {
+                    val url = web.url
+                    if (url != null) {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("link", url))
+                        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ),
+            listOf(
+                "Desktop site: ${onOff("desktop_ua")}" to {
+                    val on = !prefs.getBoolean("desktop_ua", false)
+                    prefs.edit().putBoolean("desktop_ua", on).apply()
+                    web.settings.userAgentString = if (on) DESKTOP_UA else origUA
+                    web.reload()
+                },
+                "Dark mode: ${onOff("dark_mode")}" to {
+                    if (Build.VERSION.SDK_INT < 29) {
+                        Toast.makeText(this, "Dark mode needs a newer WebView (Android 10+) on this device", Toast.LENGTH_LONG).show()
+                    } else {
+                        val on = !prefs.getBoolean("dark_mode", false)
+                        prefs.edit().putBoolean("dark_mode", on).apply()
+                        applyDarkMode()
+                    }
+                },
+                "Lite mode (no images): ${onOff("lite_mode")}" to {
+                    val on = !prefs.getBoolean("lite_mode", false)
+                    prefs.edit().putBoolean("lite_mode", on).apply()
+                    web.settings.blockNetworkImage = on
+                    web.settings.loadsImagesAutomatically = !on
+                    web.reload()
+                },
+                "AdBlock for this site: ${if (adOff) "OFF" else "ON"}" to {
+                    if (host != null) {
+                        prefs.edit().putBoolean("adblock_off_$host", !adOff).apply()
+                        Toast.makeText(this, "AdBlock ${if (adOff) "ON" else "OFF"} for $host", Toast.LENGTH_SHORT).show()
+                        web.reload()
+                    } else Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show()
+                },
+                "Save cookies for this site" to { saveCookies() },
+                "Restore cookies..." to { restoreCookies() },
+                "Scripts on this site..." to { showSiteScripts() }
+            ),
+            listOf(
+                "Site data & cache" to { showSiteData() },
+                "Voice search" to { voiceSearch() },
+                "Scripts" to { startActivity(Intent(this@MainActivity, ScriptsActivity::class.java)) },
+                "Bulb button: ${if (prefs.getBoolean("bulb_on", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("bulb_on", true)
+                    prefs.edit().putBoolean("bulb_on", on).apply()
+                    bulbBtn?.visibility = if (on &&
+                        resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
+                        View.VISIBLE else View.GONE
+                    Toast.makeText(this, "Bulb button: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                },
+                "Clear history on exit: ${onOff("clear_hist_exit")}" to {
+                    val on = !prefs.getBoolean("clear_hist_exit", false)
+                    prefs.edit().putBoolean("clear_hist_exit", on).apply()
+                    Toast.makeText(this, "Clear history on exit: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                },
+                "Permissions..." to { showPermissions() },
+                "Tools & settings..." to { showTools() }
+            )
+        ))
+    }
+
+    /** Scripts on this site (v1.7.2): toggle the scripts matching the
+     *  current page without opening the script manager. */
+    private fun showSiteScripts() {
+        val url = web.url
+        if (url == null) { Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show(); return }
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        val all = Scripts.load(prefs)
+        val matching = all.withIndex().filter { (_, s) -> Scripts.matches(s.pattern, url, host) }
+        if (matching.isEmpty()) {
+            Toast.makeText(this, "No scripts match this site", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = matching.map { (_, s) -> "${s.name}  —  ${if (s.enabled) "ON" else "OFF"}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Scripts on ${host ?: "this site"} — tap to toggle")
+            .setItems(labels) { _, which ->
+                val idx = matching[which].index
+                val l = Scripts.load(prefs)
+                l[idx] = l[idx].copy(enabled = !l[idx].enabled)
+                Scripts.save(prefs, l)
+                showSiteScripts()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showFind() {
+        val input = EditText(this).apply { setText(lastFind); hint = "Find in page…"; setPadding(24, 8, 24, 8) }
+        AlertDialog.Builder(this)
+            .setTitle("Find in page (repeat with same text = next)")
+            .setView(input)
+            .setPositiveButton("Find") { _, _ ->
+                val q = input.text.toString()
+                if (q.isEmpty()) return@setPositiveButton
+                if (q == lastFind) web.findNext(true) else { lastFind = q; web.findAllAsync(q) }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun voiceSearch() {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a site or search…")
+            }
+            startActivityForResult(intent, REQ_VOICE)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Voice search is not available on this device", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == KoniXBridge.REQ_CAPTURE || requestCode == KoniXBridge.REQ_PICK ||
+            requestCode == KoniXBridge.REQ_BT_ENABLE) {
+            if (::bridge.isInitialized) bridge.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        if (requestCode == REQ_IMPORT && resultCode == RESULT_OK && data?.data != null) {
+            try {
+                val text = contentResolver.openInputStream(data.data!!)?.bufferedReader()?.readText()
+                if (text != null) applyImport(text)
+                else Toast.makeText(this, "Import failed — cannot read the file", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Import failed — invalid backup file", Toast.LENGTH_SHORT).show()
+            }
+        }
+        if (requestCode == REQ_FILE) {
+            val cb = fileUploadCallback; fileUploadCallback = null
+            if (cb != null) {
+                var uris: Array<android.net.Uri>? = null
+                if (resultCode == RESULT_OK && data != null) {
+                    val clip = data.clipData
+                    if (clip != null && clip.itemCount > 0) {
+                        uris = Array(clip.itemCount) { clip.getItemAt(it).uri }
+                    } else if (data.data != null) {
+                        uris = arrayOf(data.data!!)
+                    }
+                }
+                cb.onReceiveValue(uris)
+            }
+        }
+        if (requestCode == REQ_VOICE && resultCode == RESULT_OK) {
+            val text = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!text.isNullOrBlank()) {
+                val pf = popupField
+                if (pf != null) { pf.setText(text); pf.setSelection(pf.text.length) }
+                else loadFromQuery(text)
+            }
+        }
+    }
+
+    // ---------- external links (v1.5.0) ----------
+    /** true = handled here (do NOT load in WebView). http/https and internal
+     *  schemes load normally; tel:/mailto:/sms:/geo:/market:/intent: go to
+     *  their apps instead of ending on a scheme error page. */
+    private fun handleExternalLink(url: String): Boolean {
+        val scheme = try { android.net.Uri.parse(url).scheme?.lowercase() } catch (e: Exception) { null } ?: return false
+        if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "data" ||
+            scheme == "blob" || scheme == "file" || scheme == "javascript") return false
+        return try {
+            val intent = if (scheme == "intent") Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                         else Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app found for this link", Toast.LENGTH_SHORT).show()
+            true // handled: never dump the user on a scheme error page
+        }
+    }
+
+    // ---------- popup windows (v1.5.0) ----------
+    private fun openPopup(resultMsg: android.os.Message) {
+        try {
+            closePopup()
+            val popup = WebView(this)
+            popup.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
+            popup.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
+                    val url = r?.url?.toString() ?: return false
+                    return handleExternalLink(url)
+                }
+                // Scripts + bridge inside popups too (v1.7.4).
+                override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(v, url, favicon)
+                    if (url != null) {
+                        updatePopupBridgeFor(url)
+                        if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
+                        runEarlyScripts(popup, url)
+                    }
+                }
+                override fun onPageFinished(v: WebView?, url: String?) {
+                    super.onPageFinished(v, url)
+                    if (url != null) {
+                        updatePopupBridgeFor(url)
+                        if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
+                        runUserScripts(popup, url)
+                    }
+                }
+                override fun shouldInterceptRequest(v: WebView?, r: WebResourceRequest?): WebResourceResponse? =
+                    this@MainActivity.interceptFor(v, r)
+            }
+            popup.webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(w: WebView?) { closePopup() }
+                override fun onCreateWindow(v: WebView?, d: Boolean, g: Boolean, m: android.os.Message?): Boolean {
+                    // a popup opening another popup reuses this same popup
+                    if (m == null) return false
+                    val t = m.obj as? WebView.WebViewTransport ?: return false
+                    t.webView = popup
+                    m.sendToTarget()
+                    return true
+                }
+                override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+                    this@MainActivity.onGeoPrompt(origin, callback)
+                }
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    this@MainActivity.onMediaPermRequest(request)
+                }
+                override fun onConsoleMessage(cm: ConsoleMessage?): Boolean =
+                    this@MainActivity.onScriptConsole(cm)
+                override fun onShowFileChooser(wv: WebView?, cb: ValueCallback<Array<android.net.Uri>>?, params: FileChooserParams?): Boolean {
+                    this@MainActivity.openFileChooser(cb, params)
+                    return true
+                }
+            }
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setBackgroundColor(Color.parseColor("#0B0B0D"))
+                setPadding(8, 8, 8, 8)
+            }
+            bar.addView(Button(this).apply {
+                text = "Close"; konixBtn(this)
+                layoutParams = LinearLayout.LayoutParams(-2, -2)
+                setOnClickListener { closePopup() }
+            })
+            bar.addView(TextView(this).apply {
+                text = "Popup window"
+                setTextColor(Color.parseColor("#C7C7CC")); textSize = 15f
+                setPadding(16, 0, 0, 0)
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(-1, -1)
+            })
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.BLACK)
+                addView(bar)
+                addView(popup, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+            popupContainer = box
+            popupWeb = popup
+            rootLayout.addView(box, FrameLayout.LayoutParams(-1, -1))
+            val transport = resultMsg.obj as WebView.WebViewTransport
+            transport.webView = popup
+            resultMsg.sendToTarget()
+        } catch (e: Exception) { /* popup is best-effort; the page keeps working */ }
+    }
+
+    private fun closePopup() {
+        popupContainer?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        popupContainer = null
+        if (popupBridgeRegistered) {
+            try { popupWeb?.removeJavascriptInterface("KoniX") } catch (e: Exception) { }
+            popupBridgeRegistered = false
+        }
+        try { popupWeb?.destroy() } catch (e: Exception) { }
+        popupWeb = null
+        // Bridge focus returns to the main window's current page.
+        if (::bridge.isInitialized) {
+            val u = if (::web.isInitialized) web.url else null
+            if (u != null) updateBridgeFor(u)
+        }
+    }
+
+    // ---------- geolocation (v1.5.0) ----------
+    private fun onGeoPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+        if (callback == null || origin == null) return
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            callback.invoke(origin, true, false)
+            return
+        }
+        geoOrigin = origin; geoCallback = callback
+        try {
+            requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOCATION)
+        } catch (e: Exception) {
+            callback.invoke(origin, false, false)
+            geoCallback = null; geoOrigin = null
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == KoniXBridge.REQ_PERM) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (::bridge.isInitialized) bridge.onPermResult(granted)
+            return
+        }
+        if (requestCode == KoniXBridge.REQ_MEDIA_PERM) {
+            val req = mediaPermRequest; mediaPermRequest = null
+            if (req != null) {
+                val granted = grantResults.isNotEmpty() && grantResults.all {
+                    it == android.content.pm.PackageManager.PERMISSION_GRANTED }
+                if (granted) req.grant(req.resources) else req.deny()
+            }
+            return
+        }
+        if (requestCode == REQ_LOCATION) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            val cb = geoCallback; val origin = geoOrigin
+            geoCallback = null; geoOrigin = null
+            if (cb != null && origin != null) cb.invoke(origin, granted, false)
+            if (!granted) Toast.makeText(this, "Location permission denied — sites cannot use your location", Toast.LENGTH_SHORT).show()
+        }
+        if (requestCode == REQ_STORAGE) {
+            if (hasStoragePerm()) Toast.makeText(this, "Storage permission granted", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------- file upload (v1.5.0) ----------
+    private fun openFileChooser(cb: ValueCallback<Array<android.net.Uri>>?, params: WebChromeClient.FileChooserParams?) {
+        fileUploadCallback?.onReceiveValue(null)
+        fileUploadCallback = cb
+        val accept = params?.acceptTypes?.firstOrNull { it.isNotBlank() } ?: "*/*"
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = accept
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE)
+        }
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Choose a file"), REQ_FILE)
+        } catch (e: Exception) {
+            fileUploadCallback?.onReceiveValue(null)
+            fileUploadCallback = null
+        }
+    }
+
+    // ---------- auto-hide bars (v1.6.0) ----------
+    private fun scheduleHide() {
+        uiHandler.removeCallbacks(hideRunnable)
+        if (prefs.getBoolean("autohide", true) && !barsHidden && customView == null) {
+            uiHandler.postDelayed(hideRunnable, 4000)
+        }
+    }
+
+    private fun hideBars() {
+        if (customView != null || !::barView.isInitialized) return
+        barsHidden = true
+        barView.visibility = View.GONE
+        quickView.visibility = View.GONE
+    }
+
+    private fun showBars() {
+        if (!::barView.isInitialized) return
+        barsHidden = false
+        barView.visibility = View.VISIBLE
+        quickView.visibility = View.VISIBLE
+        scheduleHide()
+    }
+
+    // ---------- auto night mode + brightness (v1.6.0) ----------
+    private fun isNightNow(): Boolean {
+        val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        return h >= 19 || h < 7
+    }
+
+    private fun applyDarkMode() {
+        if (Build.VERSION.SDK_INT < 29 || !::web.isInitialized) return
+        val dark = if (prefs.getBoolean("autonight", false)) isNightNow() else prefs.getBoolean("dark_mode", false)
+        @Suppress("DEPRECATION")
+        web.settings.forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+    }
+
+    private fun applyBrightness() {
+        val pct = prefs.getInt("bright_pct", -1)
+        val lp = window.attributes
+        lp.screenBrightness = if (pct < 0) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE else pct / 100f
+        window.attributes = lp
+    }
+
+    private fun showBrightness() {
+        val cur = prefs.getInt("bright_pct", -1)
+        val seek = SeekBar(this).apply {
+            max = 100
+            progress = if (cur < 0) 60 else cur
+            setPadding(32, 16, 32, 8)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("App brightness (10–100%)")
+            .setView(seek)
+            .setPositiveButton("Save") { _, _ ->
+                val v = seek.progress.coerceIn(10, 100)
+                prefs.edit().putInt("bright_pct", v).apply()
+                applyBrightness()
+            }
+            .setNeutralButton("System default") { _, _ ->
+                prefs.edit().putInt("bright_pct", -1).apply()
+                applyBrightness()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- private mode (v1.6.0) ----------
+    // WebView has ONE shared cookie/storage store, so private mode here means:
+    // nothing is recorded while it is ON (no history, no session restore), and
+    // cookies + site storage + cache are WIPED when it is turned OFF or the
+    // app closes — which also logs you out of sites. The bulb turns purple
+    // while private mode is on.
+    private fun wipeTraces() {
+        try {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+            if (::web.isInitialized) web.clearCache(true)
+        } catch (e: Exception) { /* best-effort */ }
+    }
+
+    private fun updateBulbTint() {
+        val priv = prefs.getBoolean("private_mode", false)
+        (bulbBtn?.background as? GradientDrawable)?.setColor(
+            if (priv) Color.argb(170, 88, 40, 110) else Color.argb(150, 38, 38, 43)
+        )
+    }
+
+    private fun togglePrivate() {
+        val on = !prefs.getBoolean("private_mode", false)
+        prefs.edit().putBoolean("private_mode", on).apply()
+        updateBulbTint()
+        if (on) {
+            Toast.makeText(this, "Private mode ON: nothing is recorded. Cookies and site data will be wiped when you leave it (sites will log you out).", Toast.LENGTH_LONG).show()
+        } else {
+            wipeTraces()
+            Toast.makeText(this, "Private mode OFF: cookies and site data wiped", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------- per-site desktop/mobile memory (v1.6.0) ----------
+    private fun effectiveDesktop(host: String): Boolean =
+        if (prefs.contains("ua_site_$host")) prefs.getBoolean("ua_site_$host", false)
+        else prefs.getBoolean("desktop_ua", false)
+
+    private fun applyUAFor(url: String) {
+        val h = try { android.net.Uri.parse(url).host } catch (e: Exception) { null } ?: return
+        val want = if (effectiveDesktop(h)) DESKTOP_UA else origUA
+        if (web.settings.userAgentString != want) web.settings.userAgentString = want
+    }
+
+    private fun toggleSiteDesktop() {
+        val url = web.url
+        val host = url?.let { try { android.net.Uri.parse(it).host } catch (e: Exception) { null } }
+        if (host == null) { Toast.makeText(this, "Open a site first", Toast.LENGTH_SHORT).show(); return }
+        val on = !effectiveDesktop(host)
+        prefs.edit().putBoolean("ua_site_$host", on).apply()
+        applyUAFor(url)
+        web.reload()
+        Toast.makeText(this, "Desktop mode for $host: ${if (on) "ON" else "OFF"} (remembered)", Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------- search engine + start page (v1.6.0) ----------
+    private fun searchUrl(q: String): String {
+        val enc = android.net.Uri.encode(q)
+        return when (prefs.getString("search_engine", "duckduckgo")) {
+            "google" -> "https://www.google.com/search?q=$enc"
+            "bing" -> "https://www.bing.com/search?q=$enc"
+            "startpage" -> "https://www.startpage.com/sp/search?query=$enc"
+            "custom" -> (prefs.getString("search_custom", "") ?: "").let { t ->
+                if (t.contains("%s")) t.replace("%s", enc) else t + enc
+            }
+            else -> "https://duckduckgo.com/html/?q=$enc"
+        }
+    }
+
+    private fun showSearchEngines() {
+        val ids = arrayOf("duckduckgo", "google", "bing", "startpage", "custom")
+        val names = arrayOf("DuckDuckGo", "Google", "Bing", "Startpage", "Custom...")
+        val cur = ids.indexOf(prefs.getString("search_engine", "duckduckgo")).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Search engine")
+            .setSingleChoiceItems(names, cur) { dlg, which ->
+                if (ids[which] == "custom") {
+                    val input = EditText(this).apply {
+                        setText(prefs.getString("search_custom", "") ?: "")
+                        hint = "https://example.com/search?q=%s"
+                        setPadding(24, 8, 24, 8)
+                    }
+                    AlertDialog.Builder(this).setTitle("Custom search URL")
+                        .setView(input)
+                        .setPositiveButton("Save") { _, _ ->
+                            prefs.edit().putString("search_engine", "custom")
+                                .putString("search_custom", input.text.toString().trim()).apply()
+                        }
+                        .setNegativeButton("Cancel", null).show()
+                } else {
+                    prefs.edit().putString("search_engine", ids[which]).apply()
+                    Toast.makeText(this, "Search engine: ${names[which]}", Toast.LENGTH_SHORT).show()
+                }
+                dlg.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startPage(): String =
+        prefs.getString("start_page", null)?.takeIf { it.isNotBlank() } ?: HOME
+
+    private fun showStartPage() {
+        val input = EditText(this).apply {
+            setText(prefs.getString("start_page", "") ?: "")
+            hint = "Leave empty to reset to the default home"
+            setPadding(24, 8, 24, 8)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Start page")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                var v = input.text.toString().trim()
+                if (v.isEmpty()) {
+                    prefs.edit().remove("start_page").apply()
+                } else {
+                    if (!v.startsWith("http://") && !v.startsWith("https://")) v = "https://$v"
+                    prefs.edit().putString("start_page", v).apply()
+                }
+                Toast.makeText(this, "Start page saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Use current page") { _, _ ->
+                val u = web.url
+                if (u != null) {
+                    prefs.edit().putString("start_page", u).apply()
+                    Toast.makeText(this, "Start page = current page", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- translate (v1.6.0) ----------
+    private fun translatePage() {
+        val url = web.url
+        if (url == null) { Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show(); return }
+        val lang = java.util.Locale.getDefault().language.ifBlank { "ar" }
+        web.loadUrl("https://translate.google.com/translate?sl=auto&tl=$lang&u=" + android.net.Uri.encode(url))
+    }
+
+    // ---------- long-press menus (v1.6.0) ----------
+    /** Media type for direct media-file links (v1.7.1 — external player). */
+    private fun mediaTypeFor(url: String): String? {
+        val u = url.lowercase().substringBefore('?').substringBefore('#')
+        return when {
+            u.endsWith(".mp4") || u.endsWith(".mkv") || u.endsWith(".webm") || u.endsWith(".avi") ||
+                u.endsWith(".mov") || u.endsWith(".m3u8") || u.endsWith(".mpd") || u.endsWith(".ts") -> "video/*"
+            u.endsWith(".mp3") || u.endsWith(".aac") || u.endsWith(".ogg") || u.endsWith(".m4a") ||
+                u.endsWith(".flac") || u.endsWith(".wav") -> "audio/*"
+            else -> null
+        }
+    }
+
+    private fun showLinkMenu(url: String) {
+        val mediaType = mediaTypeFor(url)
+        val items = mutableListOf("Copy link", "Open link", "Share link")
+        if (mediaType != null) items.add("Play in external player")
+        AlertDialog.Builder(this)
+            .setTitle(url)
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("link", url))
+                        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> web.loadUrl(url)
+                    2 -> {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url)
+                        }
+                        startActivity(Intent.createChooser(send, "Share link"))
+                    }
+                    3 -> {
+                        // External player (selected in v1.6.0, delivered v1.7.1):
+                        // stream the media URL straight to a player app.
+                        try {
+                            val play = Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(android.net.Uri.parse(url), mediaType)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(play)
+                        } catch (e: Exception) {
+                            Toast.makeText(this, "No player app found for this media", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showImageMenu(url: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Image")
+            .setItems(arrayOf("Save image", "Open image", "Copy image link")) { _, which ->
+                when (which) {
+                    0 -> {
+                        val name = URLUtil.guessFileName(url, null, null)
+                        val cookie = CookieManager.getInstance().getCookie(url)
+                        DownloadManager.enqueue(this, url, name, cookie, web.settings.userAgentString)
+                        DownloadService.ensure(this)
+                        Toast.makeText(this, "Downloading $name", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> web.loadUrl(url)
+                    2 -> {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("image", url))
+                        Toast.makeText(this, "Image link copied", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------- backup export / import (v1.6.0) ----------
+    private fun exportBackup() {
+        try {
+            val root = JSONObject()
+            val bm = JSONArray()
+            for ((t, u) in loadEntries("bookmarks")) bm.put(JSONArray().put(t).put(u))
+            root.put("bookmarks", bm)
+            val sc = JSONArray()
+            for (s in Scripts.load(prefs)) {
+                sc.put(JSONObject().put("name", s.name).put("pattern", s.pattern)
+                    .put("enabled", s.enabled).put("code", s.code).put("trigger", s.trigger)
+                    .put("source", s.source))
+            }
+            root.put("scripts", sc)
+            val qk = JSONArray()
+            for (i in quickDefaults.indices) qk.put(JSONArray().put(quickLabel(i)).put(quickUrl(i)))
+            root.put("quick", qk)
+            root.put("search_engine", prefs.getString("search_engine", "duckduckgo") ?: "duckduckgo")
+            prefs.getString("start_page", null)?.let { root.put("start_page", it) }
+            // Complete backup (v1.7.4): saved site cookies, bridge grants,
+            // plugin rules and per-site script storage — a reinstall used
+            // to lose all of these (and with the cookies, every login).
+            val ck = JSONObject()
+            for ((k, v) in prefs.all) if (k.startsWith("cookies_") && v is String) ck.put(k.removePrefix("cookies_"), v)
+            if (ck.length() > 0) root.put("cookies", ck)
+            val grants = JSONArray()
+            for (k in prefs.all.keys) if (k.startsWith("kxgrant_")) grants.put(k)
+            if (grants.length() > 0) root.put("bridge_grants", grants)
+            prefs.getString("kxfilter", null)?.let { root.put("filter_rules", it) }
+            prefs.getString("kxcache", null)?.let { root.put("cache_rules", it) }
+            prefs.getString("kxexec_allow", null)?.let { root.put("exec_allow", it) }
+            val store = JSONObject()
+            for ((k, v) in prefs.all) if (k.startsWith("kxstore_") && v is String) store.put(k.removePrefix("kxstore_"), v)
+            if (store.length() > 0) root.put("script_storage", store)
+            val f = File(DownloadManager.downloadDir(this), "konix_browser_backup.json")
+            f.writeText(root.toString(2))
+            Toast.makeText(this, "Backup saved: ${f.absolutePath}", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun importBackupPicker() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try { startActivityForResult(Intent.createChooser(intent, "Choose the backup file"), REQ_IMPORT) }
+        catch (e: Exception) { Toast.makeText(this, "No file manager available", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun applyImport(json: String) {
+        try {
+            val root = JSONObject(json)
+            AlertDialog.Builder(this)
+                .setTitle("Import this backup?")
+                .setMessage("Bookmarks and scripts will be MERGED with yours — existing items are kept and duplicates are skipped. Quick shortcuts and settings come from the backup. Saved cookies, bridge permissions, plugin rules and script storage are restored as well.")
+                .setPositiveButton("Import") { _, _ ->
+                    try {
+                        var addedBm = 0
+                        var addedSc = 0
+                        var restoredCk = 0
+                        var restoredGr = 0
+                        val bmArr = root.optJSONArray("bookmarks")
+                        if (bmArr != null) {
+                            // MERGE (v1.7.0): keep existing, append only new URLs.
+                            val list = loadEntries("bookmarks")
+                            val seen = list.map { it.second }.toHashSet()
+                            for (i in 0 until bmArr.length()) {
+                                val p = bmArr.optJSONArray(i) ?: continue
+                                val u = p.optString(1)
+                                if (u.isNotEmpty() && seen.add(u)) { list.add(p.optString(0) to u); addedBm++ }
+                            }
+                            saveEntries("bookmarks", list)
+                        }
+                        val scArr = root.optJSONArray("scripts")
+                        if (scArr != null) {
+                            // MERGE (v1.7.0): keep existing, append only new names.
+                            val list = Scripts.load(prefs)
+                            val seen = list.map { it.name.lowercase() }.toHashSet()
+                            for (i in 0 until scArr.length()) {
+                                val o = scArr.optJSONObject(i) ?: continue
+                                val s = UserScript(o.optString("name", "Script"), o.optString("pattern", "*"),
+                                    o.optBoolean("enabled", true), o.optString("code", ""),
+                                    Scripts.validTrigger(o.optString("trigger")), o.optString("source", ""))
+                                if (seen.add(s.name.lowercase())) { list.add(s); addedSc++ }
+                            }
+                            Scripts.save(prefs, list)
+                        }
+                        val qkArr = root.optJSONArray("quick")
+                        if (qkArr != null) {
+                            val e = prefs.edit()
+                            for (i in 0 until minOf(qkArr.length(), quickDefaults.size)) {
+                                val p = qkArr.optJSONArray(i) ?: continue
+                                e.putString("q_label_$i", p.optString(0))
+                                e.putString("q_url_$i", p.optString(1))
+                            }
+                            e.apply()
+                        }
+                        root.optString("search_engine").takeIf { it.isNotEmpty() }
+                            ?.let { prefs.edit().putString("search_engine", it).apply() }
+                        root.optString("start_page").takeIf { it.isNotEmpty() }
+                            ?.let { prefs.edit().putString("start_page", it).apply() }
+                        // v1.7.4: restore cookies / grants / rules / storage.
+                        root.optJSONObject("cookies")?.let { ckObj ->
+                            val e = prefs.edit()
+                            val keys = ckObj.keys()
+                            while (keys.hasNext()) {
+                                val h = keys.next()
+                                e.putString("cookies_" + h, ckObj.optString(h)); restoredCk++
+                            }
+                            e.apply()
+                        }
+                        root.optJSONArray("bridge_grants")?.let { grArr ->
+                            val e = prefs.edit()
+                            for (i in 0 until grArr.length()) {
+                                val k = grArr.optString(i)
+                                if (k.startsWith("kxgrant_")) { e.putBoolean(k, true); restoredGr++ }
+                            }
+                            e.apply()
+                        }
+                        root.optString("filter_rules").takeIf { it.isNotEmpty() }
+                            ?.let { prefs.edit().putString("kxfilter", it).apply() }
+                        root.optString("cache_rules").takeIf { it.isNotEmpty() }
+                            ?.let { prefs.edit().putString("kxcache", it).apply() }
+                        root.optString("exec_allow").takeIf { it.isNotEmpty() }
+                            ?.let { prefs.edit().putString("kxexec_allow", it).apply() }
+                        root.optJSONObject("script_storage")?.let { stObj ->
+                            val e = prefs.edit()
+                            val keys = stObj.keys()
+                            while (keys.hasNext()) {
+                                val h = keys.next()
+                                e.putString("kxstore_" + h, stObj.optString(h))
+                            }
+                            e.apply()
+                        }
+                        val extra = if (restoredCk > 0 || restoredGr > 0)
+                            " · cookies for $restoredCk sites, $restoredGr bridge grants" else ""
+                        Toast.makeText(this, "Backup merged: +$addedSc scripts, +$addedBm bookmarks$extra", Toast.LENGTH_LONG).show()
+                    } catch (e2: Exception) {
+                        Toast.makeText(this, "Import failed — invalid backup file", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Import failed — invalid backup file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------- tools & settings submenu (v1.6.0) ----------
+    private fun showTools() {
+        showGroupedMenu("Tools & settings", listOf(
+            listOf(
+                "Save page as PDF" to { PdfModule.print(this, web) },
+                "Screenshot" to { ScreenshotModule.capture(this, web) }
+            ),
+            listOf(
+                "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
+                "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("autohide", true)
+                    prefs.edit().putBoolean("autohide", on).apply()
+                    if (on) scheduleHide() else { uiHandler.removeCallbacks(hideRunnable); showBars() }
+                    showTools()
+                },
+                "Auto night mode: ${onOff("autonight")}" to {
+                    val on = !prefs.getBoolean("autonight", false)
+                    prefs.edit().putBoolean("autonight", on).apply()
+                    applyDarkMode()
+                    showTools()
+                },
+                "Night brightness..." to { showBrightness() },
+                "Click-to-play media: ${onOff("click_play")}" to {
+                    val on = !prefs.getBoolean("click_play", false)
+                    prefs.edit().putBoolean("click_play", on).apply()
+                    web.settings.mediaPlaybackRequiresUserGesture = on
+                    showTools()
+                },
+                "Image queue (max 4 at a time): ${onOffDefault("imgq_on")}" to {
+                    val on = !prefs.getBoolean("imgq_on", true)
+                    prefs.edit().putBoolean("imgq_on", on).apply()
+                    Toast.makeText(this, "Image queue " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
+                    showTools()
+                }
+            ),
+            listOf(
+                "Search engine..." to { showSearchEngines() },
+                "Start page..." to { showStartPage() },
+                "Desktop for this site: ${web.url?.let { u -> try { android.net.Uri.parse(u).host } catch (e: Exception) { null } }?.let { if (effectiveDesktop(it)) "ON" else "OFF" } ?: "\u2014"}" to { toggleSiteDesktop() },
+                "Clear cache & cookies on exit: ${onOff("clear_data_exit")}" to {
+                    val on = !prefs.getBoolean("clear_data_exit", false)
+                    prefs.edit().putBoolean("clear_data_exit", on).apply()
+                    showTools()
+                }
+            ),
+            listOf(
+                "Export backup" to { exportBackup() },
+                "Import backup" to { importBackupPicker() }
+            )
+        ))
+    }
+
+    // ---------- permissions (v1.8.4) ----------
+    private fun hasStoragePerm(): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) {
+            listOf(android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO,
+                android.Manifest.permission.READ_MEDIA_AUDIO)
+                .any { checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
+        } else {
+            checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+
+    private fun askBattery() {
+        try {
+            val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                Toast.makeText(this, "Battery optimization is already ignored for this app", Toast.LENGTH_SHORT).show()
+            } else {
+                startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$packageName")))
+            }
+        } catch (e: Exception) {
+            try { startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+            catch (e2: Exception) { Toast.makeText(this, "Could not open battery settings", Toast.LENGTH_SHORT).show() }
+        }
+    }
+
+    private fun askStoragePerms() {
+        val perms = when {
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(
+                android.Manifest.permission.READ_MEDIA_IMAGES,
+                android.Manifest.permission.READ_MEDIA_VIDEO,
+                android.Manifest.permission.READ_MEDIA_AUDIO)
+            Build.VERSION.SDK_INT >= 29 -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+            else -> arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+        try { requestPermissions(perms, REQ_STORAGE) } catch (e: Exception) { }
+    }
+
+    private fun showPermissions() {
+        val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+        val batt = pm.isIgnoringBatteryOptimizations(packageName)
+        val overlay = android.provider.Settings.canDrawOverlays(this)
+        val writeSet = android.provider.Settings.System.canWrite(this)
+        val storage = hasStoragePerm()
+        val allFiles = Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager()
+        fun st(b: Boolean) = if (b) "allowed" else "NOT allowed \u2014 tap to fix"
+        showGroupedMenu("Permissions", listOf(listOf(
+            "Ignore battery optimization (run in background) \u2014 ${st(batt)}" to { askBattery() },
+            "App settings (set Battery to Unrestricted there)" to {
+                try { startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:$packageName"))) } catch (e: Exception) { }
+            },
+            "Display over other apps \u2014 ${st(overlay)}" to {
+                try { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:$packageName"))) } catch (e: Exception) { }
+            },
+            "Modify system settings \u2014 ${st(writeSet)}" to {
+                try { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    android.net.Uri.parse("package:$packageName"))) } catch (e: Exception) { }
+            },
+            "Storage (photos, media, files) \u2014 ${st(storage)}" to { askStoragePerms() },
+            "All files access \u2014 ${st(allFiles)}" to {
+                if (Build.VERSION.SDK_INT >= 30) try {
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        android.net.Uri.parse("package:$packageName")))
+                } catch (e: Exception) { }
+            }
+        )))
+    }
+
+    // ---------- helpers ----------
+    private fun trimCache() {
+        try {
+            fun sizeOf(f: File): Long = when {
+                !f.exists() -> 0
+                f.isFile -> f.length()
+                else -> f.listFiles()?.sumOf { sizeOf(it) } ?: 0
+            }
+            val cap = 60L * 1024 * 1024
+            for (dir in listOf(cacheDir, codeCacheDir)) {
+                if (sizeOf(dir) > cap) dir.listFiles()?.forEach { it.deleteRecursively() }
+            }
+        } catch (e: Exception) { /* best-effort */ }
+    }
+
+    private fun loadFromQuery(q0: String) {
+        val q = q0.trim(); if (q.isEmpty()) return
+        val url = when {
+            q.startsWith("http://") || q.startsWith("https://") -> q
+            q.contains(".") && !q.contains(" ") -> "https://$q"
+            else -> searchUrl(q)
+        }
+        applyUAFor(url)
+        web.loadUrl(url)
+    }
+
+    // ---------- address pill: site name only; tap opens the full-URL popup ----------
+    private fun updateUrlDisplay(url: String?) {
+        val name = siteName(url)
+        if (name == null) {
+            urlBar.text = "Search or address..."
+            urlBar.setTextColor(Color.parseColor("#8E8E93"))
+        } else {
+            urlBar.text = name
+            urlBar.setTextColor(Color.WHITE)
+        }
+    }
+
+    /** youtube.com -> "youtube", en.wikipedia.org -> "wikipedia", bbc.co.uk -> "bbc". */
+    private fun siteName(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        var host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null } ?: return null
+        host = host.lowercase()
+        for (p in listOf("www.", "m.", "mobile.")) if (host.startsWith(p)) { host = host.removePrefix(p); break }
+        val parts = host.split('.').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        val compound = setOf("co.uk", "com.au", "co.jp", "com.br", "co.za", "co.in", "com.cn", "com.tw", "co.kr", "com.dz", "com.eg", "com.ma")
+        return when {
+            parts.size >= 3 && compound.contains(parts.takeLast(2).joinToString(".")) -> parts[parts.size - 3]
+            parts.size >= 2 -> parts[parts.size - 2]
+            else -> parts[0]
+        }
+    }
+
+    /** Full-URL editor overlay, modelled 1:1 on Achour's reference photo:
+     *  pure-black screen, one floating dark pill — a "+" (clear, for a new
+     *  address) at the left inside it, the editable full URL, a microphone
+     *  (voice input) and the blue circular Go button at the right inside it —
+     *  with bare Copy/Paste/Close actions underneath. Built as an in-activity
+     *  overlay view, not a PopupWindow, so vendor window themes can't restyle
+     *  it and the keyboard behaves like the main screen's. */
+    private fun showUrlOverlay() {
+        if (popupField != null) return
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                (resources.displayMetrics.widthPixels * 0.94).toInt(),
+                FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        }
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
+            setPadding(14, 10, 10, 10)
+        }
+        fun bareIcon(kind: Icons.Kind, action: () -> Unit) = ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(64, 64)
+            setBackgroundColor(Color.TRANSPARENT)
+            setImageDrawable(Icons.get(this@MainActivity, kind, 44))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setOnClickListener { action() }
+        }
+        // Autocomplete (v1.8.5): suggestions are the bare domains from
+        // history — host only (xxx.yyy.ddd), never paths or parameters.
+        val historyHosts = loadEntries("history").mapNotNull { (_, u) ->
+            try { android.net.Uri.parse(u).host } catch (e: Exception) { null }
+        }.map { it.lowercase() }.distinct().take(60)
+        val hostAdapter = object : ArrayAdapter<String>(this, 0, historyHosts) {
+            override fun getView(pos: Int, convertView: View?, parent: android.view.ViewGroup): View {
+                val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
+                    textSize = 17f
+                    setTextColor(Color.WHITE)
+                    setPadding(24, 16, 24, 16)
+                    setBackgroundColor(Color.parseColor("#26262B"))
+                }
+                tv.text = getItem(pos)
+                return tv
+            }
+            override fun getFilter(): android.widget.Filter = object : android.widget.Filter() {
+                override fun performFiltering(c: CharSequence?): FilterResults {
+                    val q = c?.toString()?.lowercase()?.trim().orEmpty()
+                    val list = if (q.isEmpty()) historyHosts
+                        else historyHosts.filter { it.contains(q) }
+                    return FilterResults().apply { values = list; count = list.size }
+                }
+                @Suppress("UNCHECKED_CAST")
+                override fun publishResults(c: CharSequence?, r: FilterResults?) {
+                    clear()
+                    val list = r?.values as? List<String>
+                    if (!list.isNullOrEmpty()) addAll(list)
+                    notifyDataSetChanged()
+                }
+                override fun convertResultToString(r: Any?): CharSequence = r?.toString() ?: ""
+            }
+        }
+        val field = AutoCompleteTextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 72, 1f)
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(10, 0, 10, 0)
+            textSize = 19f; isSingleLine = true
+            setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#8E8E93"))
+            hint = "Search or address..."
+            setText(web.url ?: "")
+            setSelection(text.length)
+            imeOptions = EditorInfo.IME_ACTION_GO
+            threshold = 1
+            setAdapter(hostAdapter)
+            setDropDownBackgroundDrawable(GradientDrawable().apply {
+                setColor(Color.parseColor("#26262B")); cornerRadius = 16f
+            })
+            setOnItemClickListener { _, _, _, _ -> setSelection(text.length) }
+        }
+        popupField = field
+        fun dismiss() { rootLayout.removeView(overlay); popupField = null }
+        field.setOnEditorActionListener { _, id, _ ->
+            if (id == EditorInfo.IME_ACTION_GO) { loadFromQuery(field.text.toString()); dismiss(); true } else false
+        }
+        pill.addView(bareIcon(Icons.Kind.PLUS) { field.setText(""); field.requestFocus() })
+        pill.addView(field)
+        pill.addView(bareIcon(Icons.Kind.MIC) { voiceSearch() })
+        pill.addView(ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(64, 64)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor("#0A84FF")) }
+            setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.ARROW, 44))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setOnClickListener { loadFromQuery(field.text.toString()); dismiss() }
+        })
+        col.addView(pill)
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 26 }
+        }
+        fun actionBtn(label: String, action: () -> Unit) = TextView(this).apply {
+            text = label; textSize = 17f; setTextColor(Color.parseColor("#E5E5EA"))
+            setPadding(36, 14, 36, 14)
+            setOnClickListener { action() }
+        }
+        actions.addView(actionBtn("Copy") {
+            val u = field.text.toString()
+            if (u.isNotEmpty()) {
+                (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("url", u))
+                Toast.makeText(this, "URL copied", Toast.LENGTH_SHORT).show()
+            }
+        })
+        actions.addView(actionBtn("Paste") {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = try { cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() } catch (e: Exception) { null }
+            if (!clip.isNullOrBlank()) { field.setText(clip); field.setSelection(field.text.length) }
+            else Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+        })
+        actions.addView(actionBtn("Clear") { field.setText(""); field.requestFocus() })
+        actions.addView(actionBtn("Close") { dismiss() })
+        col.addView(actions)
+        overlay.addView(col)
+        overlay.setOnClickListener { dismiss() }
+        col.setOnClickListener { /* taps on the card must not dismiss */ }
+        rootLayout.addView(overlay)
+        field.requestFocus()
+        field.postDelayed({
+            try {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm.showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            } catch (e: Exception) { /* keyboard is best-effort */ }
+        }, 150)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (::web.isInitialized) web.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onKeyDown(code: Int, e: KeyEvent?): Boolean {
+        if (code == KeyEvent.KEYCODE_BACK && ::web.isInitialized && web.canGoBack()) { web.goBack(); return true }
+        return super.onKeyDown(code, e)
+    }
+    override fun onPause() {
+        super.onPause()
+        if (::web.isInitialized) {
+            web.onPause()
+            if (bridgeRegistered) bridge.fireEvent("pause", null)
+        }
+    }
+    override fun onResume() {
+        super.onResume()
+        if (::web.isInitialized) {
+            web.onResume(); applyDarkMode(); applyBrightness()
+            if (bridgeRegistered) bridge.fireEvent("resume", bridge.statusDetail())
+            // Run-now from the script manager (v1.7.2): execute once, here.
+            val rn = prefs.getString("runnow_b64", null)
+            if (rn != null) {
+                prefs.edit().remove("runnow_b64").apply()
+                try {
+                    val code = String(android.util.Base64.decode(rn, android.util.Base64.NO_WRAP), Charsets.UTF_8)
+                    web.evaluateJavascript(
+                        "(function(arg){\n" + code +
+                            "\n})({trigger: 'runnow', url: location.href, host: location.host});", null)
+                    Toast.makeText(this, "Script ran on this page", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) { /* a bad script must never break the page */ }
+            }
+        }
+    }
+    override fun onDestroy() {
+        if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").apply()
+        // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
+        if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
+        DownloadManager.eventListener = null
+        uiHandler.removeCallbacks(hideRunnable)
+        if (::web.isInitialized) web.destroy()
+        super.onDestroy()
+    }
+}
+
+/**
+ * v1.3.1: explicit button styling. Some head-unit frameworks render the stock
+ * Material button with text the same colour as its background (invisible
+ * labels), and their fonts lack most emoji/symbol glyphs — so every button
+ * gets hard-coded colours here, and labels use words + basic arrows only.
+ */
+fun konixBtn(b: Button) {
+    b.setTextColor(Color.WHITE)
+    b.background = GradientDrawable().apply {
+        setColor(Color.parseColor("#2C2C2E"))
+        cornerRadius = 14f
+    }
+}
+
+/** Small built-in ad/tracker blocklist — suffix match on the request host. */
+private object AdBlock {
+    @Volatile var blocked: Long = 0
+    private val domains = setOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "google-analytics.com", "googletagmanager.com", "googletagservices.com",
+        "adservice.google.com", "ads.yahoo.com", "advertising.com", "adnxs.com",
+        "adsrvr.org", "amazon-adsystem.com", "scorecardresearch.com", "quantserve.com",
+        "moatads.com", "rubiconproject.com", "pubmatic.com", "openx.net",
+        "casalemedia.com", "contextweb.com", "smartadserver.com", "taboola.com",
+        "outbrain.com", "criteo.com", "ads-twitter.com", "analytics.twitter.com",
+        "connect.facebook.net", "hotjar.com", "mixpanel.com", "segment.io",
+        "amplitude.com", "nr-data.net", "smartadserver.com", "adform.net",
+        "yieldmo.com", "sharethrough.com", "triplelift.com", "indexww.com",
+        "bidswitch.net", "lijit.com", "sovrn.com", "33across.com", "emxdgt.com"
+    )
+    fun isBlocked(host: String): Boolean {
+        val h = host.lowercase()
+        if (domains.contains(h)) return true
+        for (d in domains) if (h.endsWith(".$d")) return true
+        return false
+    }
+}
