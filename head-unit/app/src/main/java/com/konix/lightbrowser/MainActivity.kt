@@ -1643,6 +1643,20 @@ class MainActivity : Activity() {
         return try {
             val intent = if (scheme == "intent") Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
                          else Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            // Keep Google Maps in the browser (v1.8.26, his setting —
+            // Tools > "Prevent Maps app opening", default ON): an
+            // intent:// aimed at the Maps app, or at a Maps web URL,
+            // loads its web target right here instead of switching
+            // apps mid-browse.
+            if (scheme == "intent" && prefs.getBoolean("block_maps_app", true) && isMapsIntent(intent)) {
+                val target = intent.getStringExtra("browser_fallback_url")
+                    ?: intent.data?.toString()
+                if (target != null && ::web.isInitialized &&
+                    (target.startsWith("http://") || target.startsWith("https://"))) {
+                    web.loadUrl(target)
+                }
+                return true
+            }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(intent)
             true
@@ -1650,6 +1664,20 @@ class MainActivity : Activity() {
             Toast.makeText(this, "No app found for this link", Toast.LENGTH_SHORT).show()
             true // handled: never dump the user on a scheme error page
         }
+    }
+
+    /** True when an intent points at Google Maps: the Maps app
+     *  package, maps.google.com, or google.com/maps. */
+    private fun isMapsIntent(intent: Intent): Boolean {
+        try {
+            if (intent.`package` == "com.google.android.apps.maps") return true
+            val u = intent.data ?: return false
+            val host = u.host?.lowercase() ?: return false
+            if (host == "maps.google.com") return true
+            if ((host == "www.google.com" || host == "google.com") &&
+                u.path?.startsWith("/maps") == true) return true
+        } catch (e: Exception) { }
+        return false
     }
 
     // ---------- popup windows (v1.5.0) ----------
@@ -2298,6 +2326,11 @@ class MainActivity : Activity() {
             ),
             listOf(
                 "Interface size..." to { showUiSize() },
+                "Prevent Maps app opening: ${onOffDefault("block_maps_app")}" to {
+                    val on = !prefs.getBoolean("block_maps_app", true)
+                    prefs.edit().putBoolean("block_maps_app", on).apply()
+                    showTools()
+                },
                 "Share my location: ${onOff("loc_share")}" to {
                     if (prefs.getBoolean("loc_share", false)) BtSync.stopLocShare(prefs)
                     else BtSync.startLocShare(this, prefs)
