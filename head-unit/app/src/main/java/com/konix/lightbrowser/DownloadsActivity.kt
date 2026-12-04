@@ -42,7 +42,7 @@ class DownloadsActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B0B0D"))
-            setPadding(kxPad(16), kxDp(12), kxDp(16), kxDp(12))
+            setPadding(kxPad(16), kxPad(12), kxPad(16), kxPad(12))
         }
         val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         titleRow.addView(TextView(this).apply {
@@ -146,7 +146,7 @@ class DownloadsActivity : Activity() {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.parseColor("#1E1E22"))
-                setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
+                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             }
             card.addView(TextView(this).apply {

@@ -40,7 +40,7 @@ class ScriptsActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B0B0D"))
-            setPadding(kxPad(16), kxDp(16), kxDp(16), kxDp(16))
+            setPadding(kxPad(16), kxPad(16), kxPad(16), kxPad(16))
         }
         root.addView(TextView(this).apply {
             text = "Scripts run automatically when a page finishes loading."
@@ -112,7 +112,7 @@ class ScriptsActivity : Activity() {
         root.addView(EditText(this).apply {
             hint = "Search scripts (name or site)"
             setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#8E8E93")); textSize = 15f
-            setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
+            setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
             background = GradientDrawable().apply { setColor(Color.parseColor("#1E1E22")); cornerRadius = 14f }
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             addTextChangedListener(object : android.text.TextWatcher {
@@ -157,7 +157,7 @@ class ScriptsActivity : Activity() {
         if (list.isEmpty()) {
             listBox.addView(TextView(this).apply {
                 text = "No scripts yet.\n\nExample — hide Shorts shelves on YouTube:\nName: NoShorts\nSite: youtube.com\nCode:\ndocument.querySelectorAll('ytd-rich-shelf-renderer').forEach(e => e.remove())"
-                setTextColor(Color.GRAY); setPadding(kxPad(8), kxDp(16), kxDp(8), kxDp(8))
+                setTextColor(Color.GRAY); setPadding(kxPad(8), kxPad(16), kxPad(8), kxPad(8))
             })
             return
         }
@@ -168,7 +168,7 @@ class ScriptsActivity : Activity() {
         if (visible.isEmpty()) {
             listBox.addView(TextView(this).apply {
                 text = "No scripts match \"$searchText\"."
-                setTextColor(Color.GRAY); setPadding(kxPad(8), kxDp(16), kxDp(8), kxDp(8))
+                setTextColor(Color.GRAY); setPadding(kxPad(8), kxPad(16), kxPad(8), kxPad(8))
             })
             return
         }
@@ -176,7 +176,7 @@ class ScriptsActivity : Activity() {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply { setColor(Color.parseColor("#1E1E22")); cornerRadius = 14f }
-                setPadding(kxPad(14), kxDp(10), kxDp(14), kxDp(10))
+                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = kxPad(10) }
             }
             card.addView(TextView(this).apply {
@@ -408,7 +408,7 @@ class ScriptsActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(kxPad(24), kxDp(8), kxDp(24), kxDp(8))
+            orientation = LinearLayout.VERTICAL; setPadding(kxPad(24), kxPad(8), kxPad(24), kxPad(8))
             addView(nameIn); addView(patIn); addView(trigBtn); addView(codeIn)
         }
         AlertDialog.Builder(this)
