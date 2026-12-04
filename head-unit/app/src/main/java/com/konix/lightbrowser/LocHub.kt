@@ -129,18 +129,27 @@ object LocHub {
   };
   geo.watchPosition = function(ok, err, opt){
     var id = nextId++;
+    var w = { ok: ok, err: err, nativeId: null, bt: false };
+    watches[id] = w;
+    // Always register with the bridge: if the stream starts after
+    // the page asked, the first fix migrates this watch over.
+    try { window.KxLoc.watch(true); } catch(e){}
     var f = freshFix();
     if (f) {
-      watches[id] = ok;
+      w.bt = true;
       if (ok) setTimeout(function(){ ok(toPos(f)); }, 0);
-      try { window.KxLoc.watch(true); } catch(e){}
     } else {
-      nativeWatches[id] = origWatch(ok, err, opt);
+      w.nativeId = origWatch(
+        function(p){ if (!w.bt && ok) ok(p); },
+        function(e){ if (!w.bt && err) err(e); }, opt);
     }
     return id;
   };
   geo.clearWatch = function(id){
-    if (watches[id]) { delete watches[id];
+    var w = watches[id];
+    if (w) {
+      if (w.nativeId !== null && w.nativeId !== undefined) { try { origClear(w.nativeId); } catch(e){} }
+      delete watches[id];
       if (Object.keys(watches).length === 0) { try { window.KxLoc.watch(false); } catch(e){} }
     } else if (nativeWatches[id] !== undefined) {
       origClear(nativeWatches[id]); delete nativeWatches[id];
@@ -148,7 +157,14 @@ object LocHub {
   };
   window.__kxLocEvent = function(f){
     var p = toPos(f);
-    for (var id in watches) { try { watches[id](p); } catch(e){} }
+    for (var id in watches) {
+      var w = watches[id];
+      if (!w.bt) {
+        w.bt = true;
+        if (w.nativeId !== null && w.nativeId !== undefined) { try { origClear(w.nativeId); } catch(e){} w.nativeId = null; }
+      }
+      try { if (w.ok) w.ok(p); } catch(e){}
+    }
   };
 })();
 """
@@ -207,7 +223,7 @@ class DeviceLocProvider : LocProvider {
             }
             lm = m; listener = l
             for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-                try { m.requestLocationUpdates(prov, 2000L, 5f, l) } catch (e: Exception) { }
+                try { m.requestLocationUpdates(prov, 1000L, 0f, l) } catch (e: Exception) { }
                 try { m.getLastKnownLocation(prov)?.let { l.onLocationChanged(it) } } catch (e: Exception) { }
             }
         } catch (e: Exception) { }

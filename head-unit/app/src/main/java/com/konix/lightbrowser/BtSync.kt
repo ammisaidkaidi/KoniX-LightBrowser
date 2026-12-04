@@ -432,10 +432,20 @@ object BtSync {
                 }
                 locSocket = sock; locOut = out; locSharing = true
                 prefs.edit().putBoolean("loc_share", true).apply()
-                val dev = LocHub.device()
-                dev?.onProduce = { f -> writeLocFix(f) }
-                dev?.start(act)
+                LocHub.device()?.start(act)
                 toast(act, "Sharing location with ${deviceName(device)}")
+                // Stream on a timer (v1.8.24, Achour's spec): the
+                // latest fix goes out every loc_interval_sec seconds
+                // (default 2, changeable in Tools) whether or not the
+                // device moved — a stationary sender stays alive.
+                thread {
+                    while (locSharing) {
+                        try { LocHub.device()?.latest()?.let { writeLocFix(it) } }
+                        catch (e: Exception) { }
+                        val sec = prefs.getInt("loc_interval_sec", 2).coerceIn(1, 60)
+                        try { Thread.sleep(sec * 1000L) } catch (e: Exception) { break }
+                    }
+                }
             } catch (e: Exception) {
                 toast(act, "Location sharing failed: ${e.message}")
                 stopLocShare(prefs)
@@ -603,6 +613,7 @@ object BtSync {
                     val fo = pkt.optJSONObject("fix") ?: continue
                     val f = LocFix.fromJson(fo, "bluetooth") ?: continue
                     LocHub.bt()?.onStreamFix(f)
+                    if (prefs.getBoolean("loc_debug", true)) toast(act, "Location updated")
                     try {
                         prefs.edit().putString("bt_fix", f.toJson().toString())
                             .putLong("bt_fix_at", System.currentTimeMillis()).apply()

@@ -2292,6 +2292,18 @@ class MainActivity : Activity() {
                     else BtSync.startLocShare(this, prefs)
                     showTools()
                 },
+                "Location stream interval: ${prefs.getInt("loc_interval_sec", 2)}s" to {
+                    val opts = listOf(1, 2, 5, 10, 30)
+                    val cur = prefs.getInt("loc_interval_sec", 2)
+                    val next = opts[(opts.indexOf(cur) + 1).coerceAtLeast(0) % opts.size]
+                    prefs.edit().putInt("loc_interval_sec", next).apply()
+                    showTools()
+                },
+                "Location debug toast: ${onOffDefault("loc_debug")}" to {
+                    val on = !prefs.getBoolean("loc_debug", true)
+                    prefs.edit().putBoolean("loc_debug", on).apply()
+                    showTools()
+                },
                 "Location source: ${LocHub.sourceLabel(prefs)}" to {
                     val ids = LocHub.ids()
                     val idx = ids.indexOf(LocHub.source(prefs))
