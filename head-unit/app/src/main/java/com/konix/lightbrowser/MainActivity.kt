@@ -94,6 +94,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         installCrashCatcher()
         prefs = getSharedPreferences("lb_prefs", MODE_PRIVATE)
+        ImageQueue.setLimit(prefs.getInt("imgq_limit", ImageQueue.DEFAULT_LIMIT))
         // v1.6.0 migration: v1.4.0's ScriptsActivity mistakenly wrote scripts
         // to a "lb" prefs file while the browser reads "lb_prefs" — rescue any
         // scripts the user created there so they actually run.
@@ -237,6 +238,7 @@ class MainActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(v, url, favicon)
+                    ImageQueue.pageStarted()
                     // Cache the UA on the UI thread for the image queue
                     // (v1.8.10) — the intercept thread must not touch
                     // WebView settings.
@@ -251,6 +253,7 @@ class MainActivity : Activity() {
                 }
                 override fun onPageFinished(v: WebView?, url: String?) {
                     super.onPageFinished(v, url)
+                    ImageQueue.pageFinished()
                     if (url != null) {
                         updateBridgeFor(url)
                         updateUrlDisplay(url)
@@ -364,6 +367,10 @@ class MainActivity : Activity() {
         }
 
         contentRoot = root; barView = bar; quickView = quick
+        // Renderer importance (v1.8.12): keep the page process bound so
+        // Android's memory killer doesn't evict it on the 2 GB unit —
+        // an evicted renderer means the page reloads from zero.
+        try { web.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_BOUND, false) } catch (e: Exception) { }
         arrangeLayout()
         // FrameLayout wrapper so the URL overlay can float above everything
         val frame = FrameLayout(this)
@@ -1304,6 +1311,7 @@ class MainActivity : Activity() {
                 // Scripts + bridge inside popups too (v1.7.4).
                 override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(v, url, favicon)
+                    ImageQueue.pageStarted()
                     if (url != null) {
                         updatePopupBridgeFor(url)
                         if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
@@ -1312,6 +1320,7 @@ class MainActivity : Activity() {
                 }
                 override fun onPageFinished(v: WebView?, url: String?) {
                     super.onPageFinished(v, url)
+                    ImageQueue.pageFinished()
                     if (url != null) {
                         updatePopupBridgeFor(url)
                         if (popupBridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
@@ -1892,6 +1901,26 @@ class MainActivity : Activity() {
     }
 
     // ---------- tools & settings submenu (v1.6.0) ----------
+    /** Image queue size picker (v1.8.12): the queue limit is
+     *  parametric — 2 / 4 / 6 / 8 images at a time. */
+    private fun showImgqSize() {
+        val opts = intArrayOf(2, 4, 6, 8)
+        val cur = prefs.getInt("imgq_limit", 4)
+        val checked = opts.indexOf(cur).takeIf { it >= 0 } ?: 1
+        AlertDialog.Builder(this)
+            .setTitle("Image queue size (images at a time)")
+            .setSingleChoiceItems(opts.map { it.toString() }.toTypedArray(), checked) { d, which ->
+                val n = opts[which]
+                prefs.edit().putInt("imgq_limit", n).apply()
+                ImageQueue.setLimit(n)
+                Toast.makeText(this, "Image queue size: $n", Toast.LENGTH_SHORT).show()
+                d.dismiss()
+                showTools()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showTools() {
         showGroupedMenu("Tools & settings", listOf(
             listOf(
@@ -1919,12 +1948,13 @@ class MainActivity : Activity() {
                     web.settings.mediaPlaybackRequiresUserGesture = on
                     showTools()
                 },
-                "Image queue (max 4 at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
+                "Image queue (max ${prefs.getInt("imgq_limit", 4)} at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
                     val on = !prefs.getBoolean("imgq_on", true)
                     prefs.edit().putBoolean("imgq_on", on).apply()
                     Toast.makeText(this, "Image queue " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
-                }
+                },
+                "Image queue size..." to { showImgqSize() }
             ),
             listOf(
                 "Search engine..." to { showSearchEngines() },

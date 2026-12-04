@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
  *  A page that fires off dozens of photos at once slams the network,
  *  the decoder and the CPU of a 2 GB head unit simultaneously. This
  *  module funnels image sub-resources through a small gate: at most
- *  [LIMIT] image downloads run concurrently; the rest wait their turn
+ *  `limit` image downloads run concurrently; the rest wait their turn
  *  inside shouldInterceptRequest (a background thread — blocking it
  *  is safe) and proceed as earlier images finish. Bytes STREAM through
  *  (nothing is buffered in RAM), request headers and page cookies are
@@ -26,10 +26,53 @@ import java.util.concurrent.TimeUnit
  *  is only touched when the pref is on. */
 object ImageQueue {
 
-    const val LIMIT = 4
+    const val DEFAULT_LIMIT = 4
     private const val ACQUIRE_TIMEOUT_S = 30L
+    private const val PAUSE_CAP_MS = 8000L
 
-    private val gate = Semaphore(LIMIT, true)
+    @Volatile private var gate = Semaphore(DEFAULT_LIMIT, true)
+
+    @Volatile var limit: Int = DEFAULT_LIMIT
+        private set
+
+    /** Change the concurrency limit (v1.8.12, parametric at Achour's
+     *  request). In-flight downloads keep — and release — the gate
+     *  they started with; new downloads use the new gate. */
+    fun setLimit(n: Int) {
+        val v = n.coerceIn(1, 16)
+        synchronized(this) {
+            if (v != limit) { limit = v; gate = Semaphore(v, true) }
+        }
+    }
+
+    // Priority pause (v1.8.12, Achour's spec): while a page's HTML /
+    // CSS / JS are still downloading, images wait. The WebView gives
+    // no per-file completion events for resources it fetches itself,
+    // so the signal is the page lifecycle itself — onPageStarted /
+    // onPageFinished, which is the browser's own "the page and its
+    // critical resources are done" marker. A hard cap releases the
+    // images anyway if a page never finishes.
+    private val pauseLock = Object()
+    private val loadingPages = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun pageStarted() { loadingPages.incrementAndGet() }
+
+    fun pageFinished() {
+        loadingPages.updateAndGet { if (it > 0) it - 1 else 0 }
+        synchronized(pauseLock) { pauseLock.notifyAll() }
+    }
+
+    private fun awaitPageIdle() {
+        if (loadingPages.get() <= 0) return
+        val deadline = System.currentTimeMillis() + PAUSE_CAP_MS
+        synchronized(pauseLock) {
+            while (loadingPages.get() > 0) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                try { pauseLock.wait(left) } catch (e: InterruptedException) { break }
+            }
+        }
+    }
 
     // Live counters (v1.8.11) so the user can SEE the queue working:
     // shown in the Tools menu item label.
@@ -66,10 +109,12 @@ object ImageQueue {
         if (!looksLikeImage(r, url)) return null
         var acquired = false
         var stream: FilterInputStream? = null
+        val g = gate // the gate this download starts with (see setLimit)
         return try {
+            awaitPageIdle()
             waitingCount.incrementAndGet()
             try {
-                acquired = gate.tryAcquire(ACQUIRE_TIMEOUT_S, TimeUnit.SECONDS)
+                acquired = g.tryAcquire(ACQUIRE_TIMEOUT_S, TimeUnit.SECONDS)
             } finally {
                 waitingCount.decrementAndGet()
             }
@@ -112,7 +157,7 @@ object ImageQueue {
                     try { super.close() } catch (e: Exception) { }
                     try { conn.disconnect() } catch (e: Exception) { }
                     activeCount.decrementAndGet()
-                    gate.release()
+                    g.release()
                 }
             }
             stream = releasing
@@ -133,7 +178,7 @@ object ImageQueue {
                 try { stream?.close() } catch (e2: Exception) { }
             } else if (acquired) {
                 activeCount.decrementAndGet()
-                gate.release()
+                g.release()
             }
             null
         }
