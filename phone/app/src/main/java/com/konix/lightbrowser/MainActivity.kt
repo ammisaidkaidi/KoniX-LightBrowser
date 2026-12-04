@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var rootLayout: FrameLayout
     private var bulbBtn: ImageButton? = null
+    private var semiBtn: ImageButton? = null
     private lateinit var contentRoot: LinearLayout
     private lateinit var barView: LinearLayout
     private lateinit var quickView: LinearLayout
@@ -66,6 +67,7 @@ class MainActivity : Activity() {
     private val REQ_STORAGE = 4246
     private val uiHandler = Handler(Looper.getMainLooper())
     private var barsHidden = false
+    @Volatile private var cachedUA: String? = null
     private val hideRunnable = Runnable { hideBars() }
     private var fileUploadCallback: ValueCallback<Array<android.net.Uri>>? = null
     private var popupWeb: WebView? = null
@@ -90,7 +92,9 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashCatcher()
         prefs = getSharedPreferences("lb_prefs", MODE_PRIVATE)
+        ImageQueue.setLimit(prefs.getInt("imgq_limit", ImageQueue.DEFAULT_LIMIT))
         // v1.6.0 migration: v1.4.0's ScriptsActivity mistakenly wrote scripts
         // to a "lb" prefs file while the browser reads "lb_prefs" — rescue any
         // scripts the user created there so they actually run.
@@ -234,6 +238,10 @@ class MainActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(v, url, favicon)
+                    // Cache the UA on the UI thread for the image queue
+                    // (v1.8.10) — the intercept thread must not touch
+                    // WebView settings.
+                    try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
                     if (url != null) {
                         updateBridgeFor(url)
                         // Shim early too (v1.7.3) so "start" scripts can use
@@ -334,7 +342,12 @@ class MainActivity : Activity() {
         // touching while the bars are hidden brings them back.
         web.setOnTouchListener { _, ev ->
             if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
-                if (barsHidden) showBars() else scheduleHide()
+                // Landscape (v1.8.7): the page is full-screen and the bars
+                // are summoned by the half-circle handle only — a page
+                // touch must not pop them up. Portrait keeps tap-to-show.
+                if (barsHidden) {
+                    if (resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) showBars()
+                } else scheduleHide()
             }
             false
         }
@@ -352,6 +365,10 @@ class MainActivity : Activity() {
         }
 
         contentRoot = root; barView = bar; quickView = quick
+        // Renderer importance (v1.8.12): keep the page process bound so
+        // Android's memory killer doesn't evict it on the 2 GB unit —
+        // an evicted renderer means the page reloads from zero.
+        try { web.setRendererPriorityPolicy(android.webkit.WebView.RENDERER_PRIORITY_BOUND, false) } catch (e: Exception) { }
         arrangeLayout()
         // FrameLayout wrapper so the URL overlay can float above everything
         val frame = FrameLayout(this)
@@ -386,12 +403,37 @@ class MainActivity : Activity() {
         frame.addView(bulbBtn)
         updateBulbTint()
 
+        // Landscape summon handle (v1.8.7, Achour's design): a blue
+        // half-circle at the bottom-centre edge with three white dots.
+        // Tap toggles the floating bars; long-press opens the menu.
+        // Landscape only — arrangeLayout() shows/hides it.
+        semiBtn = ImageButton(this).apply {
+            layoutParams = FrameLayout.LayoutParams(96, 48,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0A84FF"))
+                cornerRadii = floatArrayOf(48f, 48f, 48f, 48f, 0f, 0f, 0f, 0f)
+            }
+            setImageBitmap(threeDotsBitmap())
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = "Show bars / menu"
+            visibility = View.GONE
+            setOnClickListener { if (barsHidden) showBars() else hideBars() }
+            setOnLongClickListener { showMenu(); true }
+        }
+        frame.addView(semiBtn)
+        // Second pass now that the frame (and the handle) exist: in
+        // landscape this moves the bars out of the layout into overlays.
+        arrangeLayout()
+
         // v1.8.4: ask once for the battery-optimization exemption so the
         // app (and its downloads) can keep running in the background.
         if (!prefs.getBoolean("perm_battery_asked", false)) {
             prefs.edit().putBoolean("perm_battery_asked", true).apply()
             askBattery()
         }
+
+        showCrashIfAny()
 
         // --- First load: restored state > incoming link > last session page > home ---
         when {
@@ -423,6 +465,66 @@ class MainActivity : Activity() {
         if (::web.isInitialized && ::contentRoot.isInitialized) arrangeLayout()
     }
 
+    /** Crash catcher (v1.8.10, diagnostic): records the stack trace of
+     *  any uncaught exception to konix_crash.txt in the download folder
+     *  before the process dies, so a crash on the head unit — where no
+     *  logcat is reachable — still tells us exactly where it happened.
+     *  The next launch shows the trace in a dialog. */
+    private fun crashFile(): java.io.File =
+        java.io.File(DownloadManager.downloadDir(this), "konix_crash.txt")
+
+    private fun installCrashCatcher() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                crashFile().writeText(
+                    "KoniX Light Browser crash\n" +
+                    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(java.util.Date()) +
+                    "\nThread: ${t.name}\n\n$sw")
+            } catch (ignored: Exception) { }
+            if (prev != null) prev.uncaughtException(t, e)
+            else kotlin.system.exitProcess(1)
+        }
+    }
+
+    private fun showCrashIfAny() {
+        try {
+            val f = crashFile()
+            if (!f.exists()) return
+            val text = f.readText().take(6000)
+            if (text.isBlank()) return
+            val tv = TextView(this).apply {
+                setText(text); textSize = 12f; setTextColor(Color.WHITE)
+                setPadding(24, 16, 24, 16)
+                movementMethod = android.text.method.ScrollingMovementMethod.getInstance()
+            }
+            val sv = android.widget.ScrollView(this).apply { addView(tv) }
+            AlertDialog.Builder(this)
+                .setTitle("Last crash — please tell Koda")
+                .setView(sv)
+                .setPositiveButton("Copy") { _, _ ->
+                    (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("crash", text))
+                    Toast.makeText(this, "Crash report copied", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Delete & close") { _, _ -> try { f.delete() } catch (e: Exception) { } }
+                .show()
+        } catch (e: Exception) { /* the reporter must never crash the app */ }
+    }
+
+    /** Three white dots for the half-circle handle, drawn as a bitmap
+     *  (the head unit's font cannot be trusted with bullet glyphs). */
+    private fun threeDotsBitmap(): android.graphics.Bitmap {
+        val bmp = android.graphics.Bitmap.createBitmap(76, 24, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        for (cx in listOf(14f, 38f, 62f)) c.drawCircle(cx, 12f, 7f, p)
+        return bmp
+    }
+
     private fun arrangeLayout() {
         val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         listOf(barView, quickView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
@@ -431,25 +533,40 @@ class MainActivity : Activity() {
         progBar.layoutParams = LinearLayout.LayoutParams(-1, 4)
         web.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         if (land) {
+            // v1.8.7 (Achour's design): the WebView is full-screen and
+            // the bars FLOAT over the page as overlays in the frame, so
+            // showing/hiding them never resizes the page (no reflow).
             quickView.orientation = LinearLayout.VERTICAL
             quickView.setPadding(0, 16, 0, 16)
-            quickView.layoutParams = LinearLayout.LayoutParams(116, -1)
             for (b in quickBtns) {
                 b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = 6 }
             }
-            val webCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+            contentRoot.addView(progBar)
+            contentRoot.addView(web)
+            if (::rootLayout.isInitialized) {
+                quickView.layoutParams = FrameLayout.LayoutParams(116, -1, Gravity.LEFT)
+                barView.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
+                // Solid black backing (v1.8.8, Achour's choice): as
+                // overlays the bars no longer sit on the root's black,
+                // so they carry the same #0B0B0D themselves.
+                barView.setBackgroundColor(Color.parseColor("#0B0B0D"))
+                quickView.setBackgroundColor(Color.parseColor("#0B0B0D"))
+                rootLayout.addView(quickView)
+                rootLayout.addView(barView)
+                semiBtn?.bringToFront()
+            } else {
+                // First pass during onCreate, before the frame exists:
+                // park the bars in the root; arrangeLayout() runs again
+                // right after the frame is built and moves them out.
+                quickView.layoutParams = LinearLayout.LayoutParams(116, -1)
+                contentRoot.addView(quickView)
+                contentRoot.addView(barView)
             }
-            webCol.addView(progBar); webCol.addView(web)
-            val upper = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            }
-            upper.addView(quickView); upper.addView(webCol)
-            contentRoot.addView(upper)
-            contentRoot.addView(barView)
         } else {
+            // Portrait: the bars sit on the root's #0B0B0D again, so
+            // their own backing comes off (v1.8.8).
+            barView.setBackgroundColor(Color.TRANSPARENT)
+            quickView.setBackgroundColor(Color.TRANSPARENT)
             quickView.orientation = LinearLayout.HORIZONTAL
             quickView.setPadding(8, 0, 8, 8)
             quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
@@ -460,6 +577,14 @@ class MainActivity : Activity() {
             contentRoot.addView(quickView)
             contentRoot.addView(progBar)
             contentRoot.addView(web)
+        }
+        // Chrome handles: the half-circle rules landscape; the bulb
+        // yields to it there and keeps portrait.
+        semiBtn?.visibility = if (land) View.VISIBLE else View.GONE
+        bulbBtn?.visibility = when {
+            land -> View.GONE
+            prefs.getBoolean("bulb_on", true) -> View.VISIBLE
+            else -> View.GONE
         }
     }
 
@@ -579,6 +704,18 @@ class MainActivity : Activity() {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 KxPlugins.intercept(this, prefs, r)?.let { return it }
+                // Image queue (v1.8.9, plug-in module): at most 4
+                // image downloads at a time; the rest wait their turn
+                // instead of slamming the unit all at once. Hardened in
+                // v1.8.10: the UA comes from a UI-thread-cached field
+                // (never wv.settings on this background thread) and the
+                // call is wrapped so nothing here can escape into the
+                // WebView's callback machinery.
+                if (ImageQueue.enabled(prefs)) {
+                    try {
+                        ImageQueue.fetch(this, r, cachedUA)?.let { return it }
+                    } catch (e: Exception) { /* fall through to normal loading */ }
+                }
             }
             if (host != null && AdBlock.isBlocked(host) && !adBlockOffFor(wv)) {
                 AdBlock.blocked++
@@ -920,6 +1057,7 @@ class MainActivity : Activity() {
 
     // ---------- menu ----------
     private fun onOff(k: String) = if (prefs.getBoolean(k, false)) "ON" else "OFF"
+    private fun onOffDefault(k: String) = if (prefs.getBoolean(k, true)) "ON" else "OFF"
 
     /** Grouped menu renderer (v1.8.4): sections separated by divider
      *  lines — AlertDialog.setItems cannot draw separators, so the menu
@@ -1029,7 +1167,9 @@ class MainActivity : Activity() {
                 "Bulb button: ${if (prefs.getBoolean("bulb_on", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("bulb_on", true)
                     prefs.edit().putBoolean("bulb_on", on).apply()
-                    bulbBtn?.visibility = if (on) View.VISIBLE else View.GONE
+                    bulbBtn?.visibility = if (on &&
+                        resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
+                        View.VISIBLE else View.GONE
                     Toast.makeText(this, "Bulb button: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                 },
                 "Clear history on exit: ${onOff("clear_hist_exit")}" to {
@@ -1765,6 +1905,26 @@ class MainActivity : Activity() {
     }
 
     // ---------- tools & settings submenu (v1.6.0) ----------
+    /** Image queue size picker (v1.8.12): the queue limit is
+     *  parametric — 2 / 4 / 6 / 8 images at a time. */
+    private fun showImgqSize() {
+        val opts = intArrayOf(2, 4, 6, 8)
+        val cur = prefs.getInt("imgq_limit", 4)
+        val checked = opts.indexOf(cur).takeIf { it >= 0 } ?: 1
+        AlertDialog.Builder(this)
+            .setTitle("Image queue size (images at a time)")
+            .setSingleChoiceItems(opts.map { it.toString() }.toTypedArray(), checked) { d, which ->
+                val n = opts[which]
+                prefs.edit().putInt("imgq_limit", n).apply()
+                ImageQueue.setLimit(n)
+                Toast.makeText(this, "Image queue size: $n", Toast.LENGTH_SHORT).show()
+                d.dismiss()
+                showTools()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showTools() {
         showGroupedMenu("Tools & settings", listOf(
             listOf(
@@ -1791,7 +1951,14 @@ class MainActivity : Activity() {
                     prefs.edit().putBoolean("click_play", on).apply()
                     web.settings.mediaPlaybackRequiresUserGesture = on
                     showTools()
-                }
+                },
+                "Image queue (max ${prefs.getInt("imgq_limit", 4)} at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
+                    val on = !prefs.getBoolean("imgq_on", true)
+                    prefs.edit().putBoolean("imgq_on", on).apply()
+                    Toast.makeText(this, "Image queue " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
+                "Image queue size..." to { showImgqSize() }
             ),
             listOf(
                 "Search engine..." to { showSearchEngines() },

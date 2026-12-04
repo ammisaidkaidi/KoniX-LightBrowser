@@ -46,8 +46,9 @@ class MainActivity : Activity() {
     private lateinit var progBar: ProgressBar
     private lateinit var prefs: SharedPreferences
     private lateinit var rootLayout: FrameLayout
-    private var bulbBtn: ImageButton? = null
     private var semiBtn: ImageButton? = null
+    private var overlayCol: LinearLayout? = null
+    private var handleTapRunnable: Runnable? = null
     private lateinit var contentRoot: LinearLayout
     private lateinit var barView: LinearLayout
     private lateinit var quickView: LinearLayout
@@ -342,11 +343,12 @@ class MainActivity : Activity() {
         // touching while the bars are hidden brings them back.
         web.setOnTouchListener { _, ev ->
             if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
-                // Landscape (v1.8.7): the page is full-screen and the bars
-                // are summoned by the half-circle handle only — a page
-                // touch must not pop them up. Portrait keeps tap-to-show.
+                // Unified (v1.8.14): in auto-hide (floating) mode a
+                // page touch summons the bars; in manual (docked) mode
+                // only the half-circle handle controls them, so a
+                // touch never resizes the page.
                 if (barsHidden) {
-                    if (resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) showBars()
+                    if (prefs.getBoolean("autohide", true)) showBars()
                 } else scheduleHide()
             }
             false
@@ -376,29 +378,12 @@ class MainActivity : Activity() {
         rootLayout = frame
         setContentView(frame)
 
-        // Floating bulb (v1.4.0): semi-transparent circle at the right-middle
-        // edge; tap opens the menu. Lives in the app's own window (no overlay
-        // permission needed) and disappears during fullscreen video.
-        bulbBtn = ImageButton(this).apply {
-            setImageDrawable(Icons.get(this@MainActivity, Icons.Kind.MENU, 44))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(150, 38, 38, 43))
-            }
-            alpha = 0.85f
-            setPadding(8, 8, 8, 8)
-            layoutParams = FrameLayout.LayoutParams(64, 64, Gravity.END or Gravity.CENTER_VERTICAL)
-                .apply { marginEnd = 10 }
-            visibility = if (prefs.getBoolean("bulb_on", true)) View.VISIBLE else View.GONE
-            setOnClickListener { if (barsHidden) showBars() else showMenu() }
-        }
-        frame.addView(bulbBtn)
-        updateBulbTint()
-
-        // Landscape summon handle (v1.8.7, Achour's design): a blue
-        // half-circle at the bottom-centre edge with three white dots.
-        // Tap toggles the floating bars; long-press opens the menu.
-        // Landscape only — arrangeLayout() shows/hides it.
+        // Summon handle (v1.8.7, unified in both orientations in
+        // v1.8.14 at Achour's request): a blue half-circle at the
+        // bottom-centre edge with three white dots. One tap toggles
+        // the bars; two fast taps toggle auto-hide mode (which also
+        // decides floating vs docked bars); long-press opens the
+        // menu. The old round bulb is gone — the handle replaces it.
         semiBtn = ImageButton(this).apply {
             layoutParams = FrameLayout.LayoutParams(96, 48,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
@@ -409,13 +394,14 @@ class MainActivity : Activity() {
             setImageBitmap(threeDotsBitmap())
             scaleType = ImageView.ScaleType.CENTER
             contentDescription = "Show bars / menu"
-            visibility = View.GONE
-            setOnClickListener { if (barsHidden) showBars() else hideBars() }
+            visibility = View.VISIBLE
+            setOnClickListener { onHandleTap() }
             setOnLongClickListener { showMenu(); true }
         }
         frame.addView(semiBtn)
-        // Second pass now that the frame (and the handle) exist: in
-        // landscape this moves the bars out of the layout into overlays.
+        updateHandleTint()
+        // Second pass now that the frame (and the handle) exist:
+        // arranges the bars docked or floating per the mode.
         arrangeLayout()
 
         // v1.8.4: ask once for the battery-optimization exemption so the
@@ -507,6 +493,37 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* the reporter must never crash the app */ }
     }
 
+    // Half-circle handle gestures (v1.8.14): a tap is held for
+    // 300 ms so a second fast tap can turn it into a double-tap.
+    private fun onHandleTap() {
+        val pending = handleTapRunnable
+        if (pending != null) {
+            uiHandler.removeCallbacks(pending)
+            handleTapRunnable = null
+            toggleAutoHideMode()
+            return
+        }
+        val r = Runnable {
+            handleTapRunnable = null
+            if (barsHidden) showBars() else hideBars()
+        }
+        handleTapRunnable = r
+        uiHandler.postDelayed(r, 300)
+    }
+
+    /** Auto-hide mode IS the floating/docked switch (v1.8.14): on =
+     *  bars float over the page and hide themselves; off = bars are
+     *  docked in the layout and stay where the user put them. */
+    private fun toggleAutoHideMode() {
+        val on = !prefs.getBoolean("autohide", true)
+        prefs.edit().putBoolean("autohide", on).apply()
+        arrangeLayout()
+        if (on && !barsHidden) scheduleHide()
+        Toast.makeText(this,
+            if (on) "Auto-hide ON: bars float" else "Auto-hide OFF: bars docked",
+            Toast.LENGTH_SHORT).show()
+    }
+
     /** Three white dots for the half-circle handle, drawn as a bitmap
      *  (the head unit's font cannot be trusted with bullet glyphs). */
     private fun threeDotsBitmap(): android.graphics.Bitmap {
@@ -519,64 +536,82 @@ class MainActivity : Activity() {
 
     private fun arrangeLayout() {
         val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        // v1.8.14 (Achour's unified logic): auto-hide mode decides the
+        // bars' nature in BOTH orientations — auto-hide ON = the bars
+        // FLOAT over the page (show/hide costs no reflow); OFF = the
+        // bars are DOCKED in the layout and stay put.
+        val floating = prefs.getBoolean("autohide", true)
         listOf(barView, quickView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
         contentRoot.removeAllViews()
+        if (::rootLayout.isInitialized) overlayCol?.let { rootLayout.removeView(it) }
         barView.layoutParams = LinearLayout.LayoutParams(-1, -2)
         progBar.layoutParams = LinearLayout.LayoutParams(-1, 4)
         web.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        // Backing: floating bars carry the solid black themselves;
+        // docked bars sit on the root's own black, so theirs is off.
+        val back = if (floating) Color.parseColor("#0B0B0D") else Color.TRANSPARENT
+        barView.setBackgroundColor(back)
+        quickView.setBackgroundColor(back)
         if (land) {
-            // v1.8.7 (Achour's design): the WebView is full-screen and
-            // the bars FLOAT over the page as overlays in the frame, so
-            // showing/hiding them never resizes the page (no reflow).
             quickView.orientation = LinearLayout.VERTICAL
             quickView.setPadding(0, 16, 0, 16)
             for (b in quickBtns) {
                 b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = 6 }
             }
-            contentRoot.addView(progBar)
-            contentRoot.addView(web)
-            if (::rootLayout.isInitialized) {
+            if (floating && ::rootLayout.isInitialized) {
+                contentRoot.addView(progBar)
+                contentRoot.addView(web)
                 quickView.layoutParams = FrameLayout.LayoutParams(116, -1, Gravity.LEFT)
                 barView.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
-                // Solid black backing (v1.8.8, Achour's choice): as
-                // overlays the bars no longer sit on the root's black,
-                // so they carry the same #0B0B0D themselves.
-                barView.setBackgroundColor(Color.parseColor("#0B0B0D"))
-                quickView.setBackgroundColor(Color.parseColor("#0B0B0D"))
                 rootLayout.addView(quickView)
                 rootLayout.addView(barView)
-                semiBtn?.bringToFront()
             } else {
-                // First pass during onCreate, before the frame exists:
-                // park the bars in the root; arrangeLayout() runs again
-                // right after the frame is built and moves them out.
+                // Docked landscape (also the first-pass parking layout
+                // during onCreate, before the frame exists).
                 quickView.layoutParams = LinearLayout.LayoutParams(116, -1)
-                contentRoot.addView(quickView)
+                val webCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+                }
+                webCol.addView(progBar); webCol.addView(web)
+                val upper = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                }
+                upper.addView(quickView); upper.addView(webCol)
+                contentRoot.addView(upper)
                 contentRoot.addView(barView)
             }
         } else {
-            // Portrait: the bars sit on the root's #0B0B0D again, so
-            // their own backing comes off (v1.8.8).
-            barView.setBackgroundColor(Color.TRANSPARENT)
-            quickView.setBackgroundColor(Color.TRANSPARENT)
             quickView.orientation = LinearLayout.HORIZONTAL
             quickView.setPadding(8, 0, 8, 8)
             quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
             for (b in quickBtns) {
                 b.layoutParams = LinearLayout.LayoutParams(0, 104, 1f).apply { marginEnd = 6 }
             }
-            contentRoot.addView(barView)
-            contentRoot.addView(quickView)
-            contentRoot.addView(progBar)
-            contentRoot.addView(web)
+            if (floating && ::rootLayout.isInitialized) {
+                contentRoot.addView(progBar)
+                contentRoot.addView(web)
+                val col = overlayCol ?: LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }.also { overlayCol = it }
+                col.removeAllViews()
+                col.addView(barView)
+                col.addView(quickView)
+                col.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.TOP)
+                rootLayout.addView(col)
+            } else {
+                contentRoot.addView(barView)
+                contentRoot.addView(quickView)
+                contentRoot.addView(progBar)
+                contentRoot.addView(web)
+            }
         }
-        // Chrome handles: the half-circle rules landscape; the bulb
-        // yields to it there and keeps portrait.
-        semiBtn?.visibility = if (land) View.VISIBLE else View.GONE
-        bulbBtn?.visibility = when {
-            land -> View.GONE
-            prefs.getBoolean("bulb_on", true) -> View.VISIBLE
-            else -> View.GONE
+        // The half-circle handle rules both orientations now; it must
+        // stay above the bars it summons.
+        if (::rootLayout.isInitialized) {
+            semiBtn?.visibility = View.VISIBLE
+            semiBtn?.bringToFront()
         }
     }
 
@@ -1156,14 +1191,6 @@ class MainActivity : Activity() {
                 "Site data & cache" to { showSiteData() },
                 "Voice search" to { voiceSearch() },
                 "Scripts" to { startActivity(Intent(this@MainActivity, ScriptsActivity::class.java)) },
-                "Bulb button: ${if (prefs.getBoolean("bulb_on", true)) "ON" else "OFF"}" to {
-                    val on = !prefs.getBoolean("bulb_on", true)
-                    prefs.edit().putBoolean("bulb_on", on).apply()
-                    bulbBtn?.visibility = if (on &&
-                        resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE)
-                        View.VISIBLE else View.GONE
-                    Toast.makeText(this, "Bulb button: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
-                },
                 "Clear history on exit: ${onOff("clear_hist_exit")}" to {
                     val on = !prefs.getBoolean("clear_hist_exit", false)
                     prefs.edit().putBoolean("clear_hist_exit", on).apply()
@@ -1534,8 +1561,8 @@ class MainActivity : Activity() {
     // WebView has ONE shared cookie/storage store, so private mode here means:
     // nothing is recorded while it is ON (no history, no session restore), and
     // cookies + site storage + cache are WIPED when it is turned OFF or the
-    // app closes — which also logs you out of sites. The bulb turns purple
-    // while private mode is on.
+    // app closes — which also logs you out of sites. The half-circle
+    // handle turns purple while private mode is on.
     private fun wipeTraces() {
         try {
             CookieManager.getInstance().removeAllCookies(null)
@@ -1545,17 +1572,17 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* best-effort */ }
     }
 
-    private fun updateBulbTint() {
+    private fun updateHandleTint() {
         val priv = prefs.getBoolean("private_mode", false)
-        (bulbBtn?.background as? GradientDrawable)?.setColor(
-            if (priv) Color.argb(170, 88, 40, 110) else Color.argb(150, 38, 38, 43)
+        (semiBtn?.background as? GradientDrawable)?.setColor(
+            if (priv) Color.rgb(88, 40, 110) else Color.parseColor("#0A84FF")
         )
     }
 
     private fun togglePrivate() {
         val on = !prefs.getBoolean("private_mode", false)
         prefs.edit().putBoolean("private_mode", on).apply()
-        updateBulbTint()
+        updateHandleTint()
         if (on) {
             Toast.makeText(this, "Private mode ON: nothing is recorded. Cookies and site data will be wiped when you leave it (sites will log you out).", Toast.LENGTH_LONG).show()
         } else {
@@ -1928,6 +1955,8 @@ class MainActivity : Activity() {
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
                     prefs.edit().putBoolean("autohide", on).apply()
+                    arrangeLayout()
+                    if (on && !barsHidden) scheduleHide()
                     if (on) scheduleHide() else { uiHandler.removeCallbacks(hideRunnable); showBars() }
                     showTools()
                 },
