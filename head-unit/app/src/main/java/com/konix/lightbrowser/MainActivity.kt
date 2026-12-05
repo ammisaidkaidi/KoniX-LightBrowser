@@ -2521,6 +2521,12 @@ class MainActivity : Activity() {
                     applyDebugBorders()
                     showTools()
                 },
+                "Gesture debug toast: ${if (prefs.getBoolean("gesture_debug", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("gesture_debug", true)
+                    prefs.edit().putBoolean("gesture_debug", on).apply()
+                    Toast.makeText(this, "Gesture debug toast: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -3099,6 +3105,9 @@ class MainActivity : Activity() {
     private var edgeT0 = 0L
     private var edgeCandidate = false
     private var edgeFired = false
+    private var edgeMaxDx = 0f
+    private var edgeMaxDy = 0f
+    private var edgeVerdict = ""
 
     /** Achour's smart left-edge swipe: starts in the leftmost 3% of
      *  the screen width, travels at least 30% of the width
@@ -3118,16 +3127,30 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_DOWN -> {
                     edgeCandidate = e.x < w * 0.03f
                     edgeFired = false
+                    edgeMaxDx = 0f; edgeMaxDy = 0f; edgeVerdict = ""
                     if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (edgeCandidate && !edgeFired) {
+                    if (edgeCandidate) {
                         val dx = e.x - edgeX0
                         val dy = e.y - edgeY0
+                        if (kotlin.math.abs(dx) > kotlin.math.abs(edgeMaxDx)) edgeMaxDx = dx
+                        if (kotlin.math.abs(dy) > kotlin.math.abs(edgeMaxDy)) edgeMaxDy = dy
                         val elapsed = e.eventTime - edgeT0
-                        if (dx >= w * 0.30f && kotlin.math.abs(dx) > 2 * kotlin.math.abs(dy) && elapsed < 500) {
+                        // v1.8.37 fix: NO early vertical disqualify.
+                        // The old code killed the candidate on ANY
+                        // early MOVE with |dy| > |dx| — and a real
+                        // swipe's first millimetres are routinely
+                        // more vertical than horizontal, so almost
+                        // every genuine swipe died at birth. The
+                        // trigger-moment tests are sufficient on
+                        // their own: a vertical scroll can never
+                        // reach dx >= 30% of the width with
+                        // |dx| > 2|dy|.
+                        if (!edgeFired && dx >= w * 0.30f &&
+                            kotlin.math.abs(dx) > 2 * kotlin.math.abs(dy) && elapsed < 500) {
                             edgeFired = true
-                            edgeCandidate = false
+                            edgeVerdict = "OPENED"
                             openLeftMenu()
                             try {
                                 val cancel = MotionEvent.obtain(e.downTime, e.eventTime,
@@ -3137,10 +3160,24 @@ class MainActivity : Activity() {
                             } catch (ex: Exception) { }
                             return true
                         }
-                        if (elapsed >= 500 || kotlin.math.abs(dy) > kotlin.math.abs(dx)) edgeCandidate = false
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> edgeCandidate = false
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (edgeCandidate && prefs.getBoolean("gesture_debug", true)) {
+                        val moved = kotlin.math.max(kotlin.math.abs(edgeMaxDx), kotlin.math.abs(edgeMaxDy))
+                        if (moved > 80f) {
+                            val elapsed = e.eventTime - edgeT0
+                            val why = when {
+                                edgeFired -> "OPENED"
+                                elapsed >= 500 -> "too slow (${elapsed}ms, limit 500)"
+                                edgeMaxDx < w * 0.30f -> "too short (dx=${edgeMaxDx.toInt()}px, need ${(w * 0.30f).toInt()}px)"
+                                else -> "too vertical (dx=${edgeMaxDx.toInt()} dy=${edgeMaxDy.toInt()})"
+                            }
+                            Toast.makeText(this, "Edge swipe: $why", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    edgeCandidate = false
+                }
             }
         }
         return super.dispatchTouchEvent(e)
