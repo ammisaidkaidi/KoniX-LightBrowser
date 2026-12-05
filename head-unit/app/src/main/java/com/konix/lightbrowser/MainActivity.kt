@@ -2933,8 +2933,9 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(30) }
             }
             val colW = (resources.displayMetrics.widthPixels * 0.94).toInt()
-            val cellW = kxDp(108)
+            val cellW = kxDp(192)
             grid.columnCount = (colW / cellW).coerceIn(3, 8)
+            val discPx = kxDp(144) // v1.8.35: icons doubled at Achour's word
             for (v in topSites) {
                 val name = siteName(v.url) ?: v.host
                 val cell = LinearLayout(this).apply {
@@ -2942,17 +2943,34 @@ class MainActivity : Activity() {
                     layoutParams = android.widget.GridLayout.LayoutParams().apply { width = cellW }
                     setPadding(kxPad(6), kxPad(10), kxPad(6), kxPad(10))
                 }
-                cell.addView(TextView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(kxDp(72), kxDp(72))
+                // Icon disc: the site's real favicon when we have it
+                // (v1.8.35), over the first-letter fallback.
+                val disc = FrameLayout(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(discPx, discPx)
+                }
+                disc.addView(TextView(this).apply {
+                    layoutParams = FrameLayout.LayoutParams(-1, -1)
                     gravity = Gravity.CENTER
                     text = name.firstOrNull()?.uppercase() ?: "?"
-                    textSize = 26f; setTextColor(Color.WHITE)
+                    textSize = 34f; setTextColor(Color.WHITE)
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(palette[kotlin.math.abs(v.host.hashCode()) % palette.size])
                     }
                 })
+                fun showFav(bmp: android.graphics.Bitmap) {
+                    if (!disc.isAttachedToWindow) return
+                    disc.addView(ImageView(this).apply {
+                        layoutParams = FrameLayout.LayoutParams(-1, -1)
+                        setImageBitmap(FavIcons.circle(bmp, discPx))
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    })
+                }
+                val have = FavIcons.cached(this, v.host)
+                if (have != null) showFav(have)
+                else FavIcons.fetch(this, v.host) { bmp -> if (bmp != null) showFav(bmp) }
+                cell.addView(disc)
                 cell.addView(TextView(this).apply {
                     layoutParams = LinearLayout.LayoutParams(cellW - kxPad(10), -2).apply { topMargin = kxPad(6) }
                     gravity = Gravity.CENTER
