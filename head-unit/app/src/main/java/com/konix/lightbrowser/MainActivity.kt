@@ -1253,6 +1253,27 @@ class MainActivity : Activity() {
         } catch (e: Exception) { }
     }
 
+    /** Physical size (Achour's formula, v1.8.59): centimetres to
+     *  pixels via the panel's real X dpi. A physical target is the
+     *  same size on every screen — dp sizing never gave the handle
+     *  that, which is why it came out small on the head unit. */
+    private fun cmToPx(cm: Float): Float {
+        val dm = resources.displayMetrics
+        return cm * dm.xdpi / 2.54f
+    }
+
+    /** The three dots at a pixel scale: same proportions as the
+     *  dp design (a 76x24-unit dots bitmap, factor 0.6, against a
+     *  29-unit-tall button), driven by the button's real height. */
+    private fun threeDotsBitmapPx(btnHeightPx: Int): android.graphics.Bitmap {
+        val s = btnHeightPx * 0.6f / 29f
+        val bmp = android.graphics.Bitmap.createBitmap((76 * s).toInt().coerceAtLeast(1), (24 * s).toInt().coerceAtLeast(1), android.graphics.Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(bmp)
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        for (cx in listOf(14f, 38f, 62f)) c.drawCircle(cx * s, 12f * s, 7f * s, p)
+        return bmp
+    }
+
     private fun threeDotsBitmap(big: Boolean): android.graphics.Bitmap {
         // v1.8.18: the dots scale with density (and the portrait x2
         // factor), matching the handle's dp-based size.
@@ -1312,16 +1333,24 @@ class MainActivity : Activity() {
             }
         }
         // The half-circle handle rules both orientations now; it must
-        // stay above the bars it summons. In portrait it is twice the
-        // landscape size (v1.8.15, Achour's request): 192x96 vs 96x48.
+        // stay above the bars it summons. Landscape (v1.8.59,
+        // Achour's spec): a true half-circle of radius 1.2 cm,
+        // physically sized via xdpi — height = radius, width =
+        // diameter. Portrait keeps its settled dp size (115x58).
         if (::rootLayout.isInitialized) {
-            val bw = kxDp(if (land) 58 else 115)
-            val bh = kxDp(if (land) 29 else 58)
+            val bw: Int
+            val bh: Int
+            if (land) {
+                bh = cmToPx(1.2f).toInt().coerceAtLeast(1)
+                bw = bh * 2
+            } else {
+                bw = kxDp(115); bh = kxDp(58)
+            }
             semiBtn?.layoutParams = FrameLayout.LayoutParams(bw, bh,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
             (semiBtn?.background as? GradientDrawable)?.cornerRadii =
                 floatArrayOf(bh.toFloat(), bh.toFloat(), bh.toFloat(), bh.toFloat(), 0f, 0f, 0f, 0f)
-            semiBtn?.setImageBitmap(threeDotsBitmap(!land))
+            semiBtn?.setImageBitmap(if (land) threeDotsBitmapPx(bh) else threeDotsBitmap(true))
             semiBtn?.visibility = View.VISIBLE
             semiBtn?.bringToFront()
         }
