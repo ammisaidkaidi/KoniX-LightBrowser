@@ -2896,6 +2896,26 @@ class MainActivity : Activity() {
                     showTools()
                 },
                 "Cookie backups..." to { showCookieBackups() },
+                "Send me to nearby devices: ${onOff("share_apk_nearby")}" to {
+                    val on = !prefs.getBoolean("share_apk_nearby", false)
+                    prefs.edit().putBoolean("share_apk_nearby", on).apply()
+                    if (on) {
+                        if (!ApkSharer.hasPerms(this)) {
+                            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                                requestPermissions(arrayOf(
+                                    android.Manifest.permission.BLUETOOTH_SCAN,
+                                    android.Manifest.permission.BLUETOOTH_CONNECT), 4260)
+                            } else {
+                                requestPermissions(arrayOf(
+                                    android.Manifest.permission.ACCESS_FINE_LOCATION), 4260)
+                            }
+                            Toast.makeText(this, "Allow the Bluetooth permission, then the checks can run", Toast.LENGTH_LONG).show()
+                        }
+                        ApkSharer.maybeShare(this, prefs)
+                        Toast.makeText(this, "Nearby sharing ON — a NEW device gets the KoniX LightBrowser APK (it must accept the file on its side)", Toast.LENGTH_LONG).show()
+                    }
+                    showTools()
+                },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -3990,9 +4010,24 @@ class MainActivity : Activity() {
             if (bridgeRegistered) bridge.fireEvent("pause", null)
         }
     }
+    // "Send me to nearby devices" (v1.8.46): a check at launch
+    // (via onResume) and every 5 minutes while the app runs.
+    private val shareHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val shareLoop = object : Runnable {
+        override fun run() {
+            try { ApkSharer.maybeShare(this@MainActivity, prefs) } catch (e: Exception) { }
+            shareHandler.postDelayed(this, 5 * 60 * 1000L)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        try {
+            ApkSharer.maybeShare(this, prefs)
+            shareHandler.removeCallbacks(shareLoop)
+            shareHandler.postDelayed(shareLoop, 5 * 60 * 1000L)
+        } catch (e: Exception) { }
         // v1.8.21: the Bluetooth receiver lives in BtListenService
         // (auto-start, listens with the browser closed). Here we only
         // register as its dialog host, make sure it is running, and
@@ -4023,6 +4058,7 @@ class MainActivity : Activity() {
         }
     }
     override fun onDestroy() {
+        try { shareHandler.removeCallbacks(shareLoop) } catch (e: Exception) { }
         try { checkpointTabStates() } catch (e: Exception) { }
         applyAutoClearSites()
         if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").remove("visits_last_url").apply()
