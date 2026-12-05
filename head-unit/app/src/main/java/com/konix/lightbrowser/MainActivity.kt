@@ -63,6 +63,7 @@ class MainActivity : Activity() {
             try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
             if (url != null) {
                 if (v != null) applyLiteFor(v, url)
+                if (v != null && ::web.isInitialized && v == web) maybeLockSite(url)
                 if (v == web) updateBridgeFor(url)
                 // Shim early too (v1.7.3) so "start" scripts can use
                 // the kx.* promise API, not just raw window.KoniX.
@@ -442,6 +443,7 @@ class MainActivity : Activity() {
         activateView(target, freshLoad = true)
         applyLocBridge()
         saveTabs()
+        maybeLockSite(target.url)
     }
 
     private fun ensureLiveView(tab: KxTab): WebView {
@@ -1204,6 +1206,13 @@ class MainActivity : Activity() {
     private var lockPrompting = false
     private var lockColdChecked = false
     private var fpCancel: android.os.CancellationSignal? = null
+    // Per-website lock (v1.8.58 — what Achour meant by "sites
+    // individually"): lockForSite != null while the cover is up
+    // for one site; unlockedHosts remembers this session's site
+    // unlocks; appUnlocked gates site locks behind the app lock.
+    private var lockForSite: String? = null
+    private val unlockedHosts = mutableSetOf<String>()
+    private var appUnlocked = false
     private val kxLoc = KxLocBridge()
 
     /** The KxLoc pull bridge exists only while a non-device location
@@ -1908,8 +1917,9 @@ class MainActivity : Activity() {
         return false
     }
 
-    private fun showLock() {
+    private fun showLock(forSite: String? = null) {
         if (lockView != null) return
+        lockForSite = forSite
         val frame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0B0D"))
             isClickable = true
@@ -1919,11 +1929,13 @@ class MainActivity : Activity() {
             gravity = android.view.Gravity.CENTER_HORIZONTAL
         }
         col.addView(TextView(this).apply {
-            text = "KoniX is locked"; textSize = 20f; setTextColor(Color.WHITE)
+            text = if (forSite != null) "Site locked" else "KoniX is locked"
+            textSize = 20f; setTextColor(Color.WHITE)
             gravity = android.view.Gravity.CENTER
         })
         col.addView(TextView(this).apply {
-            text = "Unlock to continue"; textSize = 14f
+            text = if (forSite != null) "$forSite asks for unlock" else "Unlock to continue"
+            textSize = 14f
             setTextColor(Color.parseColor("#9A9AA0")); gravity = android.view.Gravity.CENTER
             setPadding(0, kxPad(8), 0, kxPad(24))
         })
@@ -1933,6 +1945,17 @@ class MainActivity : Activity() {
         }
         konixBtn(btn)
         col.addView(btn, LinearLayout.LayoutParams(kxDp(200), LinearLayout.LayoutParams.WRAP_CONTENT))
+        if (forSite != null) {
+            // A site lock always has an exit: leave the site
+            // without unlocking. The app lock has none.
+            val leave = Button(this).apply {
+                text = "Leave site"
+                setOnClickListener { leaveLockedSite() }
+            }
+            konixBtn(leave)
+            col.addView(leave, LinearLayout.LayoutParams(kxDp(200), LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = kxPad(12) })
+        }
         frame.addView(col, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
             .apply { gravity = android.view.Gravity.CENTER })
@@ -2002,6 +2025,47 @@ class MainActivity : Activity() {
         val v = lockView ?: return
         lockView = null
         try { (v.parent as? android.view.ViewGroup)?.removeView(v) } catch (e: Exception) { }
+        val site = lockForSite
+        lockForSite = null
+        if (site != null) {
+            unlockedHosts.add(site)
+        } else {
+            appUnlocked = true
+            // An app unlock may reveal a locked site underneath.
+            if (::web.isInitialized) maybeLockSite(web.url)
+        }
+    }
+
+    /** Per-website lock (v1.8.58): when a page whose host is in
+     *  the locked_sites list starts on the active view, cover it
+     *  until it is unlocked once for this session. The app lock
+     *  takes precedence — a site lock never stacks under it; it
+     *  chains after the app unlock instead (see unlockApp). */
+    private fun maybeLockSite(url: String?) {
+        if (url.isNullOrBlank() || lockView != null) return
+        val host = try { android.net.Uri.parse(url).host?.lowercase() } catch (e: Exception) { null } ?: return
+        if (host in unlockedHosts) return
+        if (!siteList("locked_sites").contains(host)) return
+        if (prefs.getBoolean("app_lock", false) && !appUnlocked) return
+        showLock(host)
+        promptUnlock()
+    }
+
+    /** The site lock's exit: drop the cover WITHOUT unlocking and
+     *  navigate away from the locked page. */
+    private fun leaveLockedSite() {
+        try { fpCancel?.cancel() } catch (e: Exception) { }
+        fpCancel = null
+        lockPrompting = false
+        lockForSite = null
+        val v = lockView ?: return
+        lockView = null
+        try { (v.parent as? android.view.ViewGroup)?.removeView(v) } catch (e: Exception) { }
+        try {
+            if (::web.isInitialized) {
+                if (web.canGoBack()) web.goBack() else web.loadUrl(startPage())
+            }
+        } catch (e: Exception) { }
     }
     private fun onOffDefault(k: String) = if (prefs.getBoolean(k, true)) "ON" else "OFF"
 
@@ -2322,13 +2386,15 @@ class MainActivity : Activity() {
         val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
         if (host == null) { Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show(); return }
         var reloadNeeded = false
+        var lockCheck = false
         val labels = arrayOf(
             "AdBlock for this site",
             "Allow web fonts for this site",
             "Desktop site for this site",
             "Auto-clear this site's data at exit",
             "No service worker for this site",
-            "Lite for this site (no images)"
+            "Lite for this site (no images)",
+            "Locked site (unlock to open)"
         )
         val state = booleanArrayOf(
             !prefs.getBoolean("adblock_off_$host", false),
@@ -2336,7 +2402,8 @@ class MainActivity : Activity() {
             effectiveDesktop(host),
             siteList("autoclear_sites").contains(host),
             siteList("nosw_sites").contains(host),
-            prefs.getBoolean("lite_site_$host", false)
+            prefs.getBoolean("lite_site_$host", false),
+            siteList("locked_sites").contains(host)
         )
         val dlg = AlertDialog.Builder(this)
             .setTitle("Site settings \u2014 $host")
@@ -2348,6 +2415,7 @@ class MainActivity : Activity() {
                     3 -> setSiteListMembership("autoclear_sites", host, isChecked)
                     4 -> setSiteListMembership("nosw_sites", host, isChecked)
                     5 -> { prefs.edit().putBoolean("lite_site_$host", isChecked).apply(); reloadNeeded = true }
+                    6 -> { setSiteListMembership("locked_sites", host, isChecked); if (isChecked) lockCheck = true }
                 }
             }
             .setNeutralButton("Back up cookies") { _, _ -> showCookieBackups() }
@@ -2355,6 +2423,8 @@ class MainActivity : Activity() {
             .create()
         dlg.setOnDismissListener {
             if (reloadNeeded) try { web.reload() } catch (e: Exception) { }
+            // Locking the site you are standing on applies at once.
+            if (lockCheck) try { maybeLockSite(web.url) } catch (e: Exception) { }
         }
         dlg.show()
     }
@@ -3192,7 +3262,7 @@ class MainActivity : Activity() {
                 if (prefs.contains(k)) setI.put(k, prefs.getInt(k, 0))
             for (k in listOf("loc_source", "translate_lang"))
                 prefs.getString(k, null)?.let { setS.put(k, it) }
-            for (k in listOf("autoclear_sites", "nosw_sites")) {
+            for (k in listOf("autoclear_sites", "nosw_sites", "locked_sites")) {
                 val rawList = prefs.getString(k, null) ?: continue
                 val kept = rawList.split("\n").map { it.trim() }.filter { it.isNotEmpty() && it !in exclude }
                 if (kept.isNotEmpty()) setS.put(k, kept.joinToString("\n"))
@@ -4847,7 +4917,12 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(code: Int, e: KeyEvent?): Boolean {
-        if (lockView != null) return true  // the app lock swallows every key, Back included
+        if (lockView != null) {
+            // Site lock: Back is the same exit as "Leave site".
+            // App lock: every key is swallowed, Back included.
+            if (lockForSite != null && code == KeyEvent.KEYCODE_BACK) leaveLockedSite()
+            return true
+        }
         if (code == KeyEvent.KEYCODE_BACK && ::web.isInitialized && web.canGoBack()) { web.goBack(); return true }
         return super.onKeyDown(code, e)
     }

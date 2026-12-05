@@ -276,7 +276,7 @@ class KoniXBridge(private val act: MainActivity) {
         val o = JSONObject()
         try {
             o.put("app", "KoniX Light Browser")
-            o.put("version", "1.8.57")
+            o.put("version", "1.8.58")
             o.put("dark", act.kxIsDark())
             o.put("online", isOnline())
             o.put("url", currentUrl ?: JSONObject.NULL)
