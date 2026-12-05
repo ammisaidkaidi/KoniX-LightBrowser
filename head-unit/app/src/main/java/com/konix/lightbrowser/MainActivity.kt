@@ -27,6 +27,8 @@ import android.webkit.*
 import android.widget.*
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * KoniX Light Browser v1.3 - essentials only, for 2GB RAM arm64 head units (1920x720)
@@ -839,6 +841,8 @@ class MainActivity : Activity() {
             intent?.data != null -> initTabs(intent.data.toString())
             else -> initTabs(null)
         }
+
+        maybeUpdateAdBlock()
 
         // Cache cap: keep the app cache under ~60MB on small-storage units
         Thread { trimCache() }.start()
@@ -2043,7 +2047,8 @@ class MainActivity : Activity() {
                 "Bookmarks" to { showBookmarks() },
                 "History" to { showHistory() },
                 "Find in page" to { showFind() },
-                "Translate page" to { translatePage() },
+                if (inTranslatedView()) "Show original" to { showOriginalPage() }
+                else "Translate page" to { translatePage() },
                 "Share page" to {
                     val url = web.url
                     if (url != null) {
@@ -2105,7 +2110,8 @@ class MainActivity : Activity() {
                 },
                 "Save cookies for this site" to { saveCookies() },
                 "Restore cookies..." to { restoreCookies() },
-                "Scripts on this site..." to { showSiteScripts() }
+                "Scripts on this site..." to { showSiteScripts() },
+                "Site settings..." to { showSiteSettings() }
             ),
             listOf(
                 "Downloads" to { startActivity(Intent(this@MainActivity, DownloadsActivity::class.java)) },
@@ -2121,6 +2127,57 @@ class MainActivity : Activity() {
                 "Tools & settings..." to { showTools() }
             )
         )
+    }
+
+    private fun setSiteListMembership(key: String, host: String, member: Boolean) {
+        val list = siteList(key)
+        if (member) { if (!list.contains(host)) list.add(host) } else list.remove(host)
+        prefs.edit().putString(key, list.joinToString("\n")).apply()
+    }
+
+    /** Site settings (v1.8.52, Achour's pick 4): every per-site
+     *  switch for the CURRENT host in one panel, over the same prefs
+     *  the individual menu items already use — adblock_off_<host>,
+     *  fonts_ok_<host>, ua_site_<host>, autoclear_sites, nosw_sites.
+     *  Nothing is migrated; this is one door to the same rooms.
+     *  Changes that only take effect on a fresh load reload the
+     *  page when the panel closes. */
+    private fun showSiteSettings() {
+        val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
+        if (host == null) { Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show(); return }
+        var reloadNeeded = false
+        val labels = arrayOf(
+            "AdBlock for this site",
+            "Allow web fonts for this site",
+            "Desktop site for this site",
+            "Auto-clear this site's data at exit",
+            "No service worker for this site"
+        )
+        val state = booleanArrayOf(
+            !prefs.getBoolean("adblock_off_$host", false),
+            prefs.getBoolean("fonts_ok_$host", false),
+            effectiveDesktop(host),
+            siteList("autoclear_sites").contains(host),
+            siteList("nosw_sites").contains(host)
+        )
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Site settings \u2014 $host")
+            .setMultiChoiceItems(labels, state) { _, which, isChecked ->
+                when (which) {
+                    0 -> { prefs.edit().putBoolean("adblock_off_$host", !isChecked).apply(); reloadNeeded = true }
+                    1 -> { prefs.edit().putBoolean("fonts_ok_$host", isChecked).apply(); reloadNeeded = true }
+                    2 -> { prefs.edit().putBoolean("ua_site_$host", isChecked).apply(); reloadNeeded = true }
+                    3 -> setSiteListMembership("autoclear_sites", host, isChecked)
+                    4 -> setSiteListMembership("nosw_sites", host, isChecked)
+                }
+            }
+            .setNeutralButton("Back up cookies") { _, _ -> showCookieBackups() }
+            .setPositiveButton("Close", null)
+            .create()
+        dlg.setOnDismissListener {
+            if (reloadNeeded) try { web.reload() } catch (e: Exception) { }
+        }
+        dlg.show()
     }
 
     /** Scripts on this site (v1.7.2): toggle the scripts matching the
@@ -2647,11 +2704,46 @@ class MainActivity : Activity() {
     }
 
     // ---------- translate (v1.6.0) ----------
+    /** Translate page (upgraded v1.8.52, Achour's pick 2): pick the
+     *  target language — remembered in pref translate_lang — and the
+     *  page reopens through Google Translate's web proxy. While a
+     *  translated page is showing, the menu item becomes
+     *  "Show original" (the pre-translate URL is kept in pref
+     *  translate_orig). Honest limit: pages behind a login can lose
+     *  their session inside the proxy view. Zero idle cost: this is
+     *  just a menu action and a URL load, no module stays loaded. */
     private fun translatePage() {
         val url = web.url
         if (url == null) { Toast.makeText(this, "Open a page first", Toast.LENGTH_SHORT).show(); return }
-        val lang = java.util.Locale.getDefault().language.ifBlank { "ar" }
-        web.loadUrl("https://translate.google.com/translate?sl=auto&tl=$lang&u=" + android.net.Uri.encode(url))
+        val langs = listOf("ar" to "\u0627\u0644\u0639\u0631\u0628\u064a\u0629", "fr" to "Fran\u00e7ais", "en" to "English")
+        val cur = prefs.getString("translate_lang", null)
+            ?: java.util.Locale.getDefault().language.ifBlank { "ar" }
+        val checked = langs.indexOfFirst { it.first == cur }.takeIf { it >= 0 } ?: 0
+        AlertDialog.Builder(this)
+            .setTitle("Translate page to...")
+            .setSingleChoiceItems(langs.map { it.second }.toTypedArray(), checked) { d, which ->
+                val lang = langs[which].first
+                prefs.edit().putString("translate_lang", lang)
+                    .putString("translate_orig", url).apply()
+                d.dismiss()
+                web.loadUrl("https://translate.google.com/translate?sl=auto&tl=$lang&u=" + android.net.Uri.encode(url))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun inTranslatedView(): Boolean {
+        val h = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null } ?: return false
+        return h == "translate.google.com" || h.endsWith("-translate.goog") ||
+            h.endsWith("translate.googleusercontent.com")
+    }
+
+    private fun showOriginalPage() {
+        val orig = prefs.getString("translate_orig", null)
+        if (orig.isNullOrBlank()) {
+            Toast.makeText(this, "Original page not known — use Back", Toast.LENGTH_SHORT).show(); return
+        }
+        web.loadUrl(orig)
     }
 
     // ---------- long-press menus (v1.6.0) ----------
@@ -2791,6 +2883,56 @@ class MainActivity : Activity() {
     }
 
     // ---------- backup export / import (v1.6.0) ----------
+    /** Restores the tab structure from a profile backup (v1.8.52):
+     *  groups and tabs REPLACE the current ones (the import dialog
+     *  says so). Runs through the normal tab machinery — every old
+     *  tab is closed properly, the imported ones are created fresh
+     *  and the saved active one is shown; pages load from their
+     *  URLs. Returns how many tabs were restored (0 = none). */
+    private fun restoreTabsFromBackup(tObj: JSONObject): Int {
+        val tArr = tObj.optJSONArray("tabs") ?: return 0
+        val gArr = tObj.optJSONArray("groups")
+        val newGroups = ArrayList<KxGroup>()
+        if (gArr != null) for (i in 0 until gArr.length()) {
+            val gp = gArr.optJSONArray(i) ?: continue
+            val gid = gp.optLong(0)
+            if (gid == 0L) continue
+            newGroups.add(KxGroup(gid, gp.optString(1, "Group"), gp.optLong(2)))
+        }
+        val gIds = newGroups.map { it.id }.toHashSet()
+        for (g in newGroups) if (g.parentId != 0L && g.parentId !in gIds) g.parentId = 0L
+        class Imp(val url: String, val title: String, val keep: Boolean, val gid: Long)
+        val imps = ArrayList<Imp>()
+        for (i in 0 until minOf(tArr.length(), 12)) {
+            val tp = tArr.optJSONArray(i) ?: continue
+            val u = tp.optString(0)
+            if (u.isEmpty()) continue
+            val gid = tp.optLong(3)
+            imps.add(Imp(u, tp.optString(1), tp.optInt(2) == 1, if (gid in gIds) gid else 0L))
+        }
+        if (imps.isEmpty()) return 0
+        // Close every current tab; closing the last one spawns a
+        // fresh start tab, which is removed again at the end.
+        for (t in ArrayList(tabs)) closeTab(t)
+        val leftover = tabs.firstOrNull()
+        tabGroups.clear(); tabGroups.addAll(newGroups)
+        nextGroupId = (newGroups.maxOfOrNull { it.id } ?: 0L) + 1
+        val created = ArrayList<KxTab>()
+        var keepCount = 0
+        for (imp in imps) {
+            val t = KxTab(nextTabId++, imp.url, imp.title)
+            t.groupId = imp.gid
+            if (imp.keep && keepCount < 3) { t.keepAlive = true; keepCount++ }
+            tabs.add(t); created.add(t)
+        }
+        val target = created[tObj.optInt("active", 0).coerceIn(0, created.size - 1)]
+        switchTab(target)
+        if (leftover != null && leftover != target) closeTab(leftover)
+        currentGroupId = target.groupId
+        saveTabs()
+        return created.size
+    }
+
     private fun exportBackup() {
         try {
             val root = JSONObject()
@@ -2824,6 +2966,41 @@ class MainActivity : Activity() {
             val store = JSONObject()
             for ((k, v) in prefs.all) if (k.startsWith("kxstore_") && v is String) store.put(k.removePrefix("kxstore_"), v)
             if (store.length() > 0) root.put("script_storage", store)
+            // Full profile (v1.8.52, Achour's pick 6): settings, tab
+            // groups + tabs and the cookie-vault backups join the
+            // backup. History stays out (privacy + size); the
+            // per-device UI scales stay out (each device keeps its
+            // own, by design); binary tab states stay out (tabs
+            // restore from their URLs).
+            val setB = JSONObject(); val setI = JSONObject(); val setS = JSONObject()
+            for (k in listOf("desktop_ua", "dark_mode", "lite_mode", "block_maps_app", "bt_listen",
+                "debug_borders", "tabs_mode_c", "autohide", "autonight", "click_play", "imgq_on",
+                "ask_apk_install", "block_fonts", "clear_hist_exit", "clear_data_exit", "loc_debug"))
+                if (prefs.contains(k)) setB.put(k, prefs.getBoolean(k, false))
+            for (k in listOf("imgq_limit", "loc_interval_sec"))
+                if (prefs.contains(k)) setI.put(k, prefs.getInt(k, 0))
+            for (k in listOf("loc_source", "translate_lang", "autoclear_sites", "nosw_sites"))
+                prefs.getString(k, null)?.let { setS.put(k, it) }
+            for ((k, v) in prefs.all) {
+                if (v !is Boolean) continue
+                if (k.startsWith("adblock_off_") || k.startsWith("fonts_ok_") ||
+                    k.startsWith("ua_site_")) setB.put(k, v)
+            }
+            root.put("settings", JSONObject().put("b", setB).put("i", setI).put("s", setS))
+            val tGroups = JSONArray()
+            for (g in tabGroups) tGroups.put(JSONArray().put(g.id).put(g.name).put(g.parentId))
+            val tTabs = JSONArray()
+            for (t in tabs) tTabs.put(JSONArray().put(t.url).put(t.title)
+                .put(if (t.keepAlive) 1 else 0).put(t.groupId))
+            root.put("tabs", JSONObject().put("groups", tGroups).put("tabs", tTabs)
+                .put("active", tabs.indexOf(activeTab).coerceAtLeast(0)))
+            try {
+                val vaultFile = File(filesDir, "cookie_backups.json")
+                if (vaultFile.exists()) {
+                    val arr = JSONObject(vaultFile.readText()).optJSONArray("backups")
+                    if (arr != null && arr.length() > 0) root.put("cookie_vault", arr)
+                }
+            } catch (e: Exception) { }
             val f = File(DownloadManager.downloadDir(this), "konix_browser_backup.json")
             f.writeText(root.toString(2))
             Toast.makeText(this, "Backup saved: ${f.absolutePath}", Toast.LENGTH_LONG).show()
@@ -2846,7 +3023,7 @@ class MainActivity : Activity() {
             val root = JSONObject(json)
             AlertDialog.Builder(this)
                 .setTitle("Import this backup?")
-                .setMessage("Bookmarks and scripts will be MERGED with yours — existing items are kept and duplicates are skipped. Quick shortcuts and settings come from the backup. Saved cookies, bridge permissions, plugin rules and script storage are restored as well.")
+                .setMessage("Bookmarks and scripts will be MERGED with yours — existing items are kept and duplicates are skipped. Quick shortcuts come from the backup. Browser settings, cookie backups, saved cookies, bridge permissions, plugin rules and script storage are restored as well. If the backup contains tabs, your current tabs and groups are REPLACED by the backup's.")
                 .setPositiveButton("Import") { _, _ ->
                     try {
                         var addedBm = 0
@@ -2926,9 +3103,44 @@ class MainActivity : Activity() {
                             }
                             e.apply()
                         }
+                        // Full profile (v1.8.52): settings, cookie
+                        // vault (merged by name), tab structure
+                        // (replaced, via the normal tab machinery).
+                        var restoredSet = 0
+                        root.optJSONObject("settings")?.let { st ->
+                            val e = prefs.edit()
+                            val bb = st.optJSONObject("b"); val ii = st.optJSONObject("i"); val ss = st.optJSONObject("s")
+                            if (bb != null) { val ks = bb.keys(); while (ks.hasNext()) { val k = ks.next(); e.putBoolean(k, bb.optBoolean(k)); restoredSet++ } }
+                            if (ii != null) { val ks = ii.keys(); while (ks.hasNext()) { val k = ks.next(); e.putInt(k, ii.optInt(k)); restoredSet++ } }
+                            if (ss != null) { val ks = ss.keys(); while (ks.hasNext()) { val k = ks.next(); e.putString(k, ss.optString(k)); restoredSet++ } }
+                            e.apply()
+                        }
+                        var restoredVault = 0
+                        root.optJSONArray("cookie_vault")?.let { vArr ->
+                            for (i in 0 until vArr.length()) {
+                                val o = vArr.optJSONObject(i) ?: continue
+                                val sitesObj = o.optJSONObject("sites") ?: continue
+                                val sites = LinkedHashMap<String, String>()
+                                val ks = sitesObj.keys()
+                                while (ks.hasNext()) { val k = ks.next(); sites[k] = sitesObj.optString(k, "") }
+                                CookieVault.add(this@MainActivity, CookieVault.Backup(
+                                    o.optString("name", "?"), o.optLong("at", 0),
+                                    o.optBoolean("global", false), sites))
+                                restoredVault++
+                            }
+                        }
+                        var restoredTabs = 0
+                        root.optJSONObject("tabs")?.let { tObj ->
+                            restoredTabs = restoreTabsFromBackup(tObj)
+                        }
+                        val prof = ArrayList<String>()
+                        if (restoredSet > 0) prof.add("$restoredSet settings")
+                        if (restoredVault > 0) prof.add("$restoredVault cookie backups")
+                        if (restoredTabs > 0) prof.add("$restoredTabs tabs")
+                        val profTxt = if (prof.isEmpty()) "" else " \u00b7 profile: " + prof.joinToString(", ")
                         val extra = if (restoredCk > 0 || restoredGr > 0)
                             " · cookies for $restoredCk sites, $restoredGr bridge grants" else ""
-                        Toast.makeText(this, "Backup merged: +$addedSc scripts, +$addedBm bookmarks$extra", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Backup merged: +$addedSc scripts, +$addedBm bookmarks$extra$profTxt", Toast.LENGTH_LONG).show()
                     } catch (e2: Exception) {
                         Toast.makeText(this, "Import failed — invalid backup file", Toast.LENGTH_SHORT).show()
                     }
@@ -2937,6 +3149,41 @@ class MainActivity : Activity() {
                 .show()
         } catch (e: Exception) {
             Toast.makeText(this, "Import failed — invalid backup file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Ad-block list (v1.8.52, Achour's pick 5): the built-in list
+     *  is always on; a downloaded hosts-format list (someonewhocares,
+     *  ~14k curated ad/tracker domains — small enough for this unit)
+     *  is stored locally, merged in AdBlock.isBlocked, refreshed
+     *  silently once a week and on demand here. A failed update
+     *  keeps the current list. */
+    private fun showAdBlockList() {
+        val at = prefs.getLong("adblock_list_at", 0L)
+        val whenTxt = if (at == 0L) "never updated"
+            else "updated " + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                .format(java.util.Date(at))
+        AlertDialog.Builder(this).setTitle("Ad-block list")
+            .setMessage("Built-in list: always on.\nDownloaded list: ${AdBlock.extraCount()} domains, $whenTxt.\nIt refreshes itself weekly — or update it now.")
+            .setPositiveButton("Update now") { _, _ ->
+                Toast.makeText(this, "Updating ad-block list...", Toast.LENGTH_SHORT).show()
+                AdBlock.update(this) { n ->
+                    if (n > 0) {
+                        prefs.edit().putLong("adblock_list_at", System.currentTimeMillis()).apply()
+                        Toast.makeText(this, "Ad-block list updated: $n domains", Toast.LENGTH_LONG).show()
+                    } else Toast.makeText(this, "Update failed \u2014 keeping the current list", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun maybeUpdateAdBlock() {
+        AdBlock.ensureLoaded(this)
+        val last = prefs.getLong("adblock_list_at", 0L)
+        if (System.currentTimeMillis() - last > 7L * 24 * 3600 * 1000) {
+            AdBlock.update(this) { n ->
+                if (n > 0) prefs.edit().putLong("adblock_list_at", System.currentTimeMillis()).apply()
+            }
         }
     }
 
@@ -3079,6 +3326,7 @@ class MainActivity : Activity() {
                 "Auto-clear sites..." to { showSiteListManager("Auto-clear sites (data wiped at exit)", "autoclear_sites") },
                 "No service worker sites..." to { showSiteListManager("Sites that may not use a service worker", "nosw_sites") },
                 "Sync cookies via Bluetooth..." to { BtSync.showSync(this@MainActivity, prefs) },
+                "Ad-block list..." to { showAdBlockList() },
                 "Export backup" to { exportBackup() },
                 "Import backup" to { importBackupPicker() }
             )
@@ -4358,6 +4606,78 @@ private object AdBlock {
         val h = host.lowercase()
         if (domains.contains(h)) return true
         for (d in domains) if (h.endsWith(".$d")) return true
+        // Downloaded list (v1.8.52): walk the host's suffixes, so the
+        // check stays O(labels) even with ~14k entries.
+        if (extra.isNotEmpty()) {
+            var x = h
+            while (true) {
+                if (extra.contains(x)) return true
+                val dot = x.indexOf('.')
+                if (dot < 0) break
+                x = x.substring(dot + 1)
+            }
+        }
         return false
+    }
+
+    // ---- downloaded list (v1.8.52) ----
+    @Volatile private var extra: Set<String> = emptySet()
+    @Volatile private var loaded = false
+
+    fun extraCount(): Int = extra.size
+
+    private fun listFile(ctx: android.content.Context) =
+        File(ctx.filesDir, "adblock_extra.txt")
+
+    /** Loads the downloaded list into memory (background, once). */
+    fun ensureLoaded(ctx: android.content.Context) {
+        if (loaded) return
+        loaded = true
+        Thread {
+            try {
+                val f = listFile(ctx)
+                if (f.exists()) extra = f.readLines().map { it.trim() }
+                    .filter { it.isNotEmpty() }.toHashSet()
+            } catch (e: Exception) { }
+        }.start()
+    }
+
+    /** Downloads a hosts-format list, parses its domains, stores
+     *  them one per line and swaps them into memory. done receives
+     *  the domain count, or -1 on failure (old list kept). */
+    fun update(ctx: android.content.Context, done: (Int) -> Unit) {
+        Thread {
+            var count = -1
+            try {
+                val conn = URL("https://someonewhocares.org/hosts/zero/hosts")
+                    .openConnection() as HttpURLConnection
+                conn.connectTimeout = 10000
+                conn.readTimeout = 15000
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13)")
+                if (conn.responseCode in 200..299) {
+                    val set = HashSet<String>()
+                    conn.inputStream.bufferedReader().useLines { lines ->
+                        for (line in lines) {
+                            val t = line.trim()
+                            if (t.isEmpty() || t.startsWith("#")) continue
+                            val parts = t.split(Regex("\\s+"))
+                            if (parts.size >= 2 && (parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1")) {
+                                val d = parts[1].lowercase()
+                                if (d.contains('.') && d != "localhost" && !d.endsWith(".local")) set.add(d)
+                            }
+                        }
+                    }
+                    if (set.size > 500) {
+                        listFile(ctx).writeText(set.joinToString("\n"))
+                        extra = set
+                        count = set.size
+                    }
+                }
+                conn.disconnect()
+            } catch (e: Exception) { count = -1 }
+            val n = count
+            Handler(Looper.getMainLooper()).post { done(n) }
+        }.start()
     }
 }
