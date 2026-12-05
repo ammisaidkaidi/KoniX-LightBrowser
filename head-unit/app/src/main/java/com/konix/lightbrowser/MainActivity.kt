@@ -3370,7 +3370,7 @@ class MainActivity : Activity() {
      *  Tap the scrim or any item to close it. */
     private var leftTabsGrid: GridLayout? = null
     private var leftTabsTitle: TextView? = null
-    private var leftCloseGroupBtn: TextView? = null
+    private var leftCloseGroupBtn: View? = null
     private var leftPanelW: Int = 0
 
     private fun groupOf(id: Long): KxGroup? = tabGroups.firstOrNull { it.id == id }
@@ -3534,8 +3534,21 @@ class MainActivity : Activity() {
                     }
                 })
             }
+            if (t.keepAlive) {
+                // v1.8.43 (Achour): a live tab is marked with a
+                // green dot on the corner of its disc.
+                val dotPx = kxDp(26)
+                disc.addView(View(this).apply {
+                    layoutParams = FrameLayout.LayoutParams(dotPx, dotPx, Gravity.TOP or Gravity.RIGHT)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#30D158"))
+                        setStroke(kxDp(3).coerceAtLeast(2), Color.parseColor("#141416"))
+                    }
+                })
+            }
             cell.addView(disc)
-            val label = (t.title.takeIf { it.isNotBlank() } ?: name) + if (t.keepAlive) " (live)" else ""
+            val label = t.title.takeIf { it.isNotBlank() } ?: name
             labelOf(cell, label, gold = t == activeTab)
             cell.setOnClickListener { closeLeftMenu(); switchTab(t) }
             cell.setOnLongClickListener {
@@ -3616,27 +3629,33 @@ class MainActivity : Activity() {
         }
         leftTabsTitle = title
         topBar.addView(title)
-        fun barBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = label; textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
-            background = GradientDrawable().apply {
-                cornerRadius = kxDp(10).toFloat()
-                setColor(Color.parseColor("#26262B"))
+        // v1.8.43 (Achour): the bar buttons are ICONS, all
+        // stretched — each takes an equal share of the bar.
+        fun barBtn(kind: Icons.Kind, desc: String, onClick: () -> Unit): ImageView {
+            val img = Icons.get(this, kind, 30)
+            return ImageView(this).apply {
+                setImageDrawable(img)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = desc
+                setPadding(kxPad(10), kxPad(10), kxPad(10), kxPad(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = kxDp(10).toFloat()
+                    setColor(Color.parseColor("#26262B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(0, kxDp(54), 1f).apply { leftMargin = kxPad(8) }
+                setOnClickListener { onClick() }
             }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = kxPad(8) }
-            setOnClickListener { onClick() }
         }
-        topBar.addView(barBtn("Add tab") {
+        topBar.addView(barBtn(Icons.Kind.TAB_ADD, "Add tab") {
             closeLeftMenu(); newTab()
         })
-        topBar.addView(barBtn("Create group") {
+        topBar.addView(barBtn(Icons.Kind.FOLDER_ADD, "Create group") {
             promptGroupName("Create group", "") { name ->
                 tabGroups.add(KxGroup(nextGroupId++, name, currentGroupId))
                 saveTabs(); renderLeftTabs()
             }
         })
-        val closeBtn = barBtn("Close group") {
+        val closeBtn = barBtn(Icons.Kind.LEVEL_UP, "Close group") {
             currentGroupId = groupParent(currentGroupId)
             renderLeftTabs()
         }

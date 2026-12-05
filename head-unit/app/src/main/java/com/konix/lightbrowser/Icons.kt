@@ -18,7 +18,7 @@ import android.graphics.drawable.BitmapDrawable
  * and scaled to ~84% of the canvas so they sit smaller and cleaner.
  */
 object Icons {
-    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE, COPY, PASTE, ERASE, CLOSE }
+    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE, COPY, PASTE, ERASE, CLOSE, TAB_ADD, FOLDER_ADD, LEVEL_UP }
 
     fun get(ctx: Context, kind: Kind, dp: Int = 24, raw: Boolean = false): BitmapDrawable {
         val density = ctx.resources.displayMetrics.density
@@ -122,6 +122,28 @@ object Icons {
             }
             Kind.CLOSE -> {
                 line(0.30f, 0.30f, 0.70f, 0.70f); line(0.70f, 0.30f, 0.30f, 0.70f)
+            }
+            Kind.TAB_ADD -> {
+                // window outline with a plus — "add tab"
+                c.drawRoundRect(RectF(0.18f * S, 0.26f * S, 0.82f * S, 0.76f * S), 0.07f * S, 0.07f * S, stroke)
+                line(0.50f, 0.40f, 0.50f, 0.62f); line(0.39f, 0.51f, 0.61f, 0.51f)
+            }
+            Kind.FOLDER_ADD -> {
+                // folder outline with a plus — "create group"
+                val fp = Path()
+                fp.moveTo(0.16f * S, 0.76f * S); fp.lineTo(0.16f * S, 0.30f * S)
+                fp.lineTo(0.42f * S, 0.30f * S); fp.lineTo(0.52f * S, 0.40f * S)
+                fp.lineTo(0.84f * S, 0.40f * S); fp.lineTo(0.84f * S, 0.76f * S)
+                fp.close()
+                c.drawPath(fp, stroke)
+                line(0.50f, 0.53f, 0.50f, 0.67f); line(0.43f, 0.60f, 0.57f, 0.60f)
+            }
+            Kind.LEVEL_UP -> {
+                // arrow rising into a tray — "close group / go to parent"
+                line(0.50f, 0.64f, 0.50f, 0.30f)
+                line(0.33f, 0.45f, 0.50f, 0.28f); line(0.67f, 0.45f, 0.50f, 0.28f)
+                line(0.24f, 0.80f, 0.76f, 0.80f)
+                line(0.24f, 0.80f, 0.24f, 0.68f); line(0.76f, 0.80f, 0.76f, 0.68f)
             }
             Kind.BOOKMARK -> {
                 // ribbon bookmark: outline with the notch at the bottom
