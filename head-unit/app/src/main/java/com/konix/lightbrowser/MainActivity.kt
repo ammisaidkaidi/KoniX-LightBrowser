@@ -3352,6 +3352,15 @@ class MainActivity : Activity() {
                 "Background audio: ${onOff("bg_audio")}" to {
                     val on = !prefs.getBoolean("bg_audio", false)
                     prefs.edit().putBoolean("bg_audio", on).apply()
+                    // v1.8.56: the keeper starts NOW, while the app
+                    // is foreground — starting it at backgrounding
+                    // time crashed this unit (see BgAudioService).
+                    if (on) {
+                        try { BgAudioService.start(this, if (::web.isInitialized) web.url else null) } catch (e: Exception) { }
+                        try { BgAudioService.releaseLocks(this) } catch (e: Exception) { }
+                    } else {
+                        try { BgAudioService.stop(this) } catch (e: Exception) { }
+                    }
                     Toast.makeText(this, "Background audio " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
@@ -4623,7 +4632,13 @@ class MainActivity : Activity() {
             // foreground service keeps the process alive, so the
             // page's audio keeps playing in the background.
             if (prefs.getBoolean("bg_audio", false)) {
-                try { BgAudioService.start(this@MainActivity, web.url) } catch (e: Exception) { }
+                // v1.8.56: the keeper is already running (started
+                // while foreground); onPause only arms its locks.
+                // Starting a foreground service HERE is what
+                // crashed — this unit never promoted it in time.
+                if (BgAudioService.running) {
+                    try { BgAudioService.holdLocks(this@MainActivity, web.url) } catch (e: Exception) { }
+                }
             } else {
                 web.onPause()
                 // v1.8.16 (his speed pick 4): freeze the page's timers too,
@@ -4642,7 +4657,15 @@ class MainActivity : Activity() {
         // (auto-start, listens with the browser closed). Here we only
         // register as its dialog host, make sure it is running, and
         // pick up anything that arrived while the browser was closed.
-        try { BgAudioService.stop(this) } catch (e: Exception) { }
+        // v1.8.56: the keeper runs whenever the toggle is ON. The
+        // app is foreground here, so (re)starting it is always
+        // safe; its locks are dropped while we browse.
+        if (prefs.getBoolean("bg_audio", false)) {
+            try { BgAudioService.start(this, if (::web.isInitialized) web.url else null) } catch (e: Exception) { }
+            try { BgAudioService.releaseLocks(this) } catch (e: Exception) { }
+        } else {
+            try { BgAudioService.stop(this) } catch (e: Exception) { }
+        }
         BtSync.uiHost = this
         try { BtListenService.sync(this) } catch (e: Exception) { }
         try { BtSync.takePending(this, prefs) } catch (e: Exception) { }

@@ -14,24 +14,36 @@ import android.os.IBinder
  * Background audio keeper (v1.8.53, Achour's pick 3): a minimal
  * foreground service whose only job is to keep the process alive
  * while the browser is in the background, so the active page's
- * audio keeps playing. Started from MainActivity.onPause when the
- * Tools toggle (pref bg_audio) is ON, stopped on resume. It plays
- * nothing itself and holds no player — the page in the WebView is
- * the player; this service is the reason Android doesn't kill it.
+ * audio keeps playing. It plays nothing itself and holds no
+ * player — the page in the WebView is the player; this service
+ * is the reason Android doesn't kill it.
  *
- * v1.8.55 CRASH FIX: the first version built its notification
- * (channel, PendingIntent, host lookup) inside one big try/catch
- * in onStartCommand, with startForeground() at the END of it. When
- * anything in that block threw on the head unit, startForeground
- * was never reached, the exception was swallowed — and the system
- * killed the app with ForegroundServiceDidNotStartInTimeException
- * (his crash log, 2026-12-05 19:48). Now startForeground() runs
- * FIRST, in onCreate, with a minimal notification that cannot
- * fail; onStartCommand only upgrades the text and takes the
- * locks, each in its own try/catch.
+ * Lifecycle (v1.8.56 — read this before touching it):
+ *  - v1.8.53 started the service from MainActivity.onPause. On
+ *    Achour's head unit that crashed the app:
+ *    ForegroundServiceDidNotStartInTimeException (his crash logs,
+ *    2026-12-05 19:48 and 19:53) — the unit suspends/freezes the
+ *    process at backgrounding faster than the service can promote
+ *    itself, and the wake lock that would prevent the suspend is
+ *    held by the very service that never got to run.
+ *  - v1.8.55's fix (startForeground first in onCreate) was NOT
+ *    enough — the same crash recurred, proving the promotion
+ *    itself never happens in time when started at backgrounding.
+ *  - v1.8.56: the service is started ONLY while the app is
+ *    unambiguously foreground (when the toggle is turned ON, and
+ *    from onResume while the toggle is ON) and then RUNS for as
+ *    long as the toggle stays ON. onPause never starts it — it
+ *    only sends ACTION_HOLD to the already-running service so it
+ *    takes its wake/wifi locks; onResume sends ACTION_RELEASE.
+ *    If the service is somehow not running at onPause, nothing is
+ *    started — background audio just doesn't engage that once.
+ *  Price, stated plainly: while the toggle is ON there is a
+ *  small persistent notification. That is the cost of the keeper
+ *  already running before the screen goes off.
  *
- * Honest limit: a page whose player checks page visibility can
- * still stop on its own — no app-side trick prevents that.
+ * startForeground() still runs FIRST in onCreate (v1.8.55), with
+ * a bare-notification fallback, so the promotion contract holds
+ * even on the foreground starts.
  */
 class BgAudioService : Service() {
 
@@ -61,13 +73,12 @@ class BgAudioService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         // The startForegroundService contract: this call must happen
         // promptly and must not depend on anything that can throw.
         try {
             startForeground(4253, makeNotification("Background audio"))
         } catch (e: Exception) {
-            // Last-resort: a bare notification, no channel work, no
-            // PendingIntent — startForeground must still be reached.
             try {
                 @Suppress("DEPRECATION")
                 val bare = Notification.Builder(this)
@@ -80,20 +91,7 @@ class BgAudioService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Upgrade the notification with the site's name (best effort;
-        // the service is already foreground from onCreate).
-        try {
-            val host = intent?.getStringExtra("url")?.let {
-                try { android.net.Uri.parse(it).host } catch (e: Exception) { null }
-            }
-            startForeground(4253, makeNotification(
-                "Background audio" + if (host != null) " — $host" else ""))
-        } catch (e: Exception) { }
-        // Layer B (v1.8.54): with the screen off the CPU and the
-        // Wi-Fi radio sleep — a partial wake lock and a wifi lock
-        // are what keep the stream decoding and flowing. Both are
-        // released when the service stops (on return to the app).
+    private fun acquireLocks() {
         try {
             if (wakeLock == null) {
                 val pm = getSystemService(android.os.PowerManager::class.java)
@@ -109,12 +107,38 @@ class BgAudioService : Service() {
             }
             if (wifiLock?.isHeld != true) wifiLock?.acquire()
         } catch (e: Exception) { }
+    }
+
+    private fun dropLocks() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) { }
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) { }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_RELEASE -> dropLocks()
+            else -> {
+                // A start (foreground) or ACTION_HOLD (backgrounding):
+                // refresh the notification text and take the locks.
+                // A foreground start is followed immediately by an
+                // ACTION_RELEASE from MainActivity, so the locks are
+                // only ever held while the app is actually away.
+                try {
+                    val host = intent?.getStringExtra("url")?.let {
+                        try { android.net.Uri.parse(it).host } catch (e: Exception) { null }
+                    }
+                    startForeground(4253, makeNotification(
+                        "Background audio" + if (host != null) " — $host" else ""))
+                } catch (e: Exception) { }
+                acquireLocks()
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) { }
-        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) { }
+        running = false
+        dropLocks()
         wakeLock = null
         wifiLock = null
         super.onDestroy()
@@ -122,10 +146,38 @@ class BgAudioService : Service() {
 
     companion object {
         private const val CHANNEL = "konix_bg_audio"
+        private const val ACTION_HOLD = "com.konix.lightbrowser.bgaudio.HOLD"
+        private const val ACTION_RELEASE = "com.konix.lightbrowser.bgaudio.RELEASE"
 
+        /** True while the service instance exists. MainActivity
+         *  checks this before sending HOLD — it never starts the
+         *  service from a backgrounding path (v1.8.56). */
+        @Volatile var running: Boolean = false
+            private set
+
+        /** Foreground-only start (toggle ON / onResume). */
         fun start(ctx: Context, url: String?) {
             val i = Intent(ctx, BgAudioService::class.java).putExtra("url", url)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        /** Sent from onPause: the running keeper takes its locks.
+         *  Plain startService — delivering an intent to an already
+         *  running foreground service is not a new service start. */
+        fun holdLocks(ctx: Context, url: String?) {
+            try {
+                ctx.startService(Intent(ctx, BgAudioService::class.java)
+                    .setAction(ACTION_HOLD).putExtra("url", url))
+            } catch (e: Exception) { }
+        }
+
+        /** Sent from onResume / right after a foreground start:
+         *  the keeper stays alive but drops its locks. */
+        fun releaseLocks(ctx: Context) {
+            try {
+                ctx.startService(Intent(ctx, BgAudioService::class.java)
+                    .setAction(ACTION_RELEASE))
+            } catch (e: Exception) { }
         }
 
         fun stop(ctx: Context) {
