@@ -2667,27 +2667,69 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Opens [url] in a new tab inside [groupId] and switches to it. */
+    private fun openLinkInNewTab(url: String, groupId: Long) {
+        if (tabs.size >= 12) {
+            Toast.makeText(this, "12 tabs maximum", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val t = KxTab(nextTabId++, url, "")
+        t.groupId = groupId
+        tabs.add(t)
+        switchTab(t)
+        saveTabs()
+    }
+
+    /** "Open in new Group" (v1.8.49): pick the group the new tab
+     *  is born in — or create a fresh group for it. */
+    private fun showOpenInGroup(url: String) {
+        val all = ArrayList<Pair<Long, String>>()
+        fun walk(gid: Long, prefix: String) {
+            val label = if (gid == 0L) "Global Group" else prefix + groupName(gid)
+            all.add(gid to label)
+            for (sub in childGroups(gid)) walk(sub.id, label + " / ")
+        }
+        walk(0L, "")
+        val names = (all.map { it.second } + "+ New group...").toTypedArray()
+        AlertDialog.Builder(this).setTitle("Open in group...").setItems(names) { _, which ->
+            if (which == all.size) {
+                promptGroupName("New group", "") { name ->
+                    val g = KxGroup(nextGroupId++, name, 0L)
+                    tabGroups.add(g)
+                    saveTabs()
+                    openLinkInNewTab(url, g.id)
+                }
+            } else {
+                openLinkInNewTab(url, all[which].first)
+            }
+        }.show()
+    }
+
     private fun showLinkMenu(url: String) {
         val mediaType = mediaTypeFor(url)
-        val items = mutableListOf("Copy link", "Open link", "Share link")
+        val items = mutableListOf("Copy link", "Open link", "Share link",
+            "Open in new tab", "Open in new Group", "Share link via Bluetooth")
         if (mediaType != null) items.add("Play in external player")
         AlertDialog.Builder(this)
             .setTitle(url)
             .setItems(items.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> {
+                when (items[which]) {
+                    "Copy link" -> {
                         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("link", url))
                         Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> web.loadUrl(url)
-                    2 -> {
+                    "Open link" -> web.loadUrl(url)
+                    "Share link" -> {
                         val send = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url)
                         }
                         startActivity(Intent.createChooser(send, "Share link"))
                     }
-                    3 -> {
+                    "Open in new tab" -> openLinkInNewTab(url, activeTab?.groupId ?: 0L)
+                    "Open in new Group" -> showOpenInGroup(url)
+                    "Share link via Bluetooth" -> BtSync.sendLink(this, prefs, url, url)
+                    "Play in external player" -> {
                         // External player (selected in v1.6.0, delivered v1.7.1):
                         // stream the media URL straight to a player app.
                         try {
@@ -3434,7 +3476,6 @@ class MainActivity : Activity() {
                 }
                 disc.addView(letterTv)
                 fun showFav(bmp: android.graphics.Bitmap) {
-                    if (!disc.isAttachedToWindow) return
                     // v1.8.36 (Achour): a real logo REPLACES the letter
                     // — the letter disc is hidden, not just covered.
                     letterTv.visibility = View.GONE
@@ -3900,7 +3941,6 @@ class MainActivity : Activity() {
             disc.addView(letterTv)
             if (!host.isNullOrBlank()) {
                 fun showFav(bmp: android.graphics.Bitmap) {
-                    if (!disc.isAttachedToWindow) return
                     letterTv.visibility = View.GONE
                     disc.addView(ImageView(this).apply {
                         layoutParams = FrameLayout.LayoutParams(-1, -1)

@@ -19,10 +19,11 @@ import java.net.URL
  * which returns a PNG for a domain at a requested size. Results are
  * cached in memory and on disk (filesDir/favicons/<host>.png), so
  * each site is fetched at most once, ever. The service answers with
- * a tiny generic globe for domains it doesn't know — anything under
- * 32px wide is treated as "no icon" and the caller keeps its
- * first-letter fallback. A failed fetch is remembered for the
- * session so the grid never hammers the network.
+ * a tiny generic globe for domains it doesn't know — identified
+ * by content hash and treated as "no icon", so the caller keeps
+ * its first-letter fallback. A definitively-failed fetch is
+ * remembered for the session so the grid never hammers the
+ * network.
  */
 object FavIcons {
     private val mem = HashMap<String, Bitmap>()
@@ -57,31 +58,58 @@ object FavIcons {
         fetch(ctx, host) { }
     }
 
+    // Google's generic globe (returned for domains it doesn't
+    // know), identified by content hash — measured from the live
+    // service. A REAL favicon of the same 16px size must not be
+    // rejected, which the old ">= 32px or nothing" rule did — one
+    // of the two reasons grid logos never appeared (v1.8.50).
+    private const val GLOBE_MD5 = "b8a0bf372c762e966cc99ede8682bc71"
+
+    private fun md5(bytes: ByteArray): String = try {
+        java.security.MessageDigest.getInstance("MD5").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) { "" }
+
     /** Fetch in the background; the callback runs on the main thread
-     *  with the icon, or null when the site has none we can use. */
+     *  with the icon, or null when the site has none we can use.
+     *  Sources, in order: Google's favicon service (any real size,
+     *  generic globe excluded), the site's apple-touch-icon, then
+     *  its favicon.ico. A host is remembered as failed for the
+     *  session only when a server actually answered — a dead
+     *  network must not blacklist every site until the next launch. */
     fun fetch(ctx: Context, host: String, onReady: (Bitmap?) -> Unit) {
         if (failed.contains(host)) { onReady(null); return }
         val appCtx = ctx.applicationContext
         Thread {
-            var result: Bitmap? = null
-            try {
-                val url = URL("https://www.google.com/s2/favicons?domain=$host&sz=128")
-                val conn = url.openConnection() as HttpURLConnection
-                conn.connectTimeout = 3000
-                conn.readTimeout = 3000
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13)")
-                conn.inputStream.use { input ->
-                    val bytes = input.readBytes()
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (bmp != null && bmp.width >= 32) {
-                        try { file(appCtx, host).writeBytes(bytes) } catch (e: Exception) { }
-                        result = bmp
+            var responded = false
+            fun grab(urlStr: String, minW: Int, rejectGlobe: Boolean): Bitmap? {
+                try {
+                    val conn = URL(urlStr).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 6000
+                    conn.readTimeout = 6000
+                    conn.instanceFollowRedirects = true
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13)")
+                    val code = conn.responseCode
+                    responded = true
+                    if (code in 200..299) {
+                        conn.inputStream.use { input ->
+                            val bytes = input.readBytes()
+                            if (rejectGlobe && md5(bytes) == GLOBE_MD5) return null
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (bmp != null && bmp.width >= minW) {
+                                try { file(appCtx, host).writeBytes(bytes) } catch (e: Exception) { }
+                                return bmp
+                            }
+                        }
                     }
-                }
-                conn.disconnect()
-            } catch (e: Exception) { result = null }
-            if (result != null) mem[host] = result!! else failed.add(host)
+                    conn.disconnect()
+                } catch (e: Exception) { }
+                return null
+            }
+            var result = grab("https://www.google.com/s2/favicons?domain=$host&sz=128", 16, rejectGlobe = true)
+            if (result == null) result = grab("https://$host/apple-touch-icon.png", 32, rejectGlobe = false)
+            if (result == null) result = grab("https://$host/favicon.ico", 16, rejectGlobe = false)
+            if (result != null) mem[host] = result!! else if (responded) failed.add(host)
             val r = result
             main.post { onReady(r) }
         }.start()
