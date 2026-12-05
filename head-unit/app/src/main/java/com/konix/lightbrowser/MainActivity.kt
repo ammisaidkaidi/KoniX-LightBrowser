@@ -2895,6 +2895,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Tabs mode: ${if (on) "C — tabs stay live" else "B — tabs suspended (light)"}", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
+                "Cookie backups..." to { showCookieBackups() },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -3469,6 +3470,179 @@ class MainActivity : Activity() {
                 if (name.isNotEmpty()) onOk(name)
             }
             .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptText(title: String, hint: String, initial: String, onOk: (String) -> Unit) {
+        val field = EditText(this).apply {
+            this.hint = hint
+            setText(initial)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            setBackgroundColor(Color.parseColor("#26262B"))
+            setPadding(kxPad(20), kxPad(14), kxPad(20), kxPad(14))
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+            addView(field)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                val name = field.text?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty()) onOk(name)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Every host the browser knows — the reach of a "global"
+     *  cookie backup (history + bookmarks + most-visited). */
+    private fun knownHosts(): List<String> {
+        val hosts = LinkedHashSet<String>()
+        fun add(url: String?) {
+            val h = try { android.net.Uri.parse(url ?: "").host?.lowercase() } catch (e: Exception) { null }
+            if (!h.isNullOrBlank()) hosts.add(h)
+        }
+        for ((_, u) in loadEntries("history")) add(u)
+        for ((_, u) in loadEntries("bookmarks")) add(u)
+        val raw = prefs.getString("visits", "") ?: ""
+        for (line in raw.split('\n')) {
+            val h = line.substringBefore('/')
+            if (h.isNotBlank()) hosts.add(h)
+        }
+        return hosts.toList()
+    }
+
+    /** Cookie backups screen (v1.8.45): back up the current site
+     *  or all sites under a name, restore by tapping a backup,
+     *  delete by long-press. */
+    private fun showCookieBackups() {
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+        val shortFmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+        var dlg: AlertDialog? = null
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(16), kxPad(12), kxPad(16), kxPad(12))
+        }
+        fun actionRow(label: String, onClick: () -> Unit) {
+            col.addView(TextView(this).apply {
+                text = label; textSize = 17f; setTextColor(Color.parseColor("#0A84FF"))
+                setPadding(kxPad(12), kxPad(14), kxPad(12), kxPad(14))
+                setOnClickListener { onClick() }
+            })
+        }
+        val curHost = if (::web.isInitialized) try {
+            android.net.Uri.parse(web.url ?: "").host?.lowercase()
+        } catch (e: Exception) { null } else null
+        actionRow("Back up current site" + (curHost?.let { " ($it)" } ?: "")) {
+            when {
+                curHost == null -> Toast.makeText(this, "No site is open", Toast.LENGTH_SHORT).show()
+                else -> {
+                    val cookies = CookieVault.captureSite(curHost)
+                    if (cookies == null) {
+                        Toast.makeText(this, "No cookies found for $curHost", Toast.LENGTH_SHORT).show()
+                    } else {
+                        dlg?.dismiss()
+                        promptText("Name this backup", "Backup name",
+                            "$curHost — " + shortFmt.format(java.util.Date())) { name ->
+                            val replaced = CookieVault.add(this, CookieVault.Backup(
+                                name, System.currentTimeMillis(), false, mapOf(curHost to cookies)))
+                            Toast.makeText(this, "Backup '$name' saved" +
+                                if (replaced) " (replaced the old one)" else "",
+                                Toast.LENGTH_SHORT).show()
+                            showCookieBackups()
+                        }
+                    }
+                }
+            }
+        }
+        actionRow("Back up all sites (global)") {
+            val sites = CookieVault.captureGlobal(knownHosts())
+            if (sites.isEmpty()) {
+                Toast.makeText(this, "No cookies found on any known site", Toast.LENGTH_SHORT).show()
+            } else {
+                dlg?.dismiss()
+                promptText("Name this backup", "Backup name",
+                    "Global — " + shortFmt.format(java.util.Date())) { name ->
+                    val replaced = CookieVault.add(this, CookieVault.Backup(
+                        name, System.currentTimeMillis(), true, sites))
+                    Toast.makeText(this, "Backup '$name' saved — ${sites.size} sites" +
+                        if (replaced) " (replaced the old one)" else "",
+                        Toast.LENGTH_LONG).show()
+                    showCookieBackups()
+                }
+            }
+        }
+        val backups = CookieVault.load(this).sortedByDescending { it.at }
+        if (backups.isEmpty()) {
+            col.addView(TextView(this).apply {
+                text = "No backups yet"
+                textSize = 14f; setTextColor(Color.parseColor("#8E8E93"))
+                setPadding(kxPad(12), kxPad(16), kxPad(12), kxPad(8))
+            })
+        }
+        for (b in backups) {
+            val scope = if (b.global) "Global — ${b.sites.size} sites" else (b.sites.keys.firstOrNull() ?: "")
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(kxPad(12), kxPad(12), kxPad(12), kxPad(12))
+            }
+            row.addView(TextView(this).apply {
+                text = b.name; textSize = 17f; setTextColor(Color.WHITE)
+            })
+            row.addView(TextView(this).apply {
+                text = "$scope · ${fmt.format(java.util.Date(b.at))}"
+                textSize = 13f; setTextColor(Color.parseColor("#8E8E93"))
+            })
+            row.setOnClickListener {
+                dlg?.dismiss()
+                AlertDialog.Builder(this)
+                    .setTitle("Restore '${b.name}'?")
+                    .setMessage("The current cookies of " +
+                        (if (b.global) "every site in this backup" else scope) +
+                        " will be replaced by the backup's.")
+                    .setPositiveButton("Restore") { _, _ ->
+                        CookieVault.restore(b) { n ->
+                            Toast.makeText(this, "Restored $n cookies from '${b.name}'", Toast.LENGTH_LONG).show()
+                            if (::web.isInitialized && (b.global || b.sites.containsKey(curHost))) {
+                                try { web.reload() } catch (e: Exception) { }
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            row.setOnLongClickListener {
+                dlg?.dismiss()
+                AlertDialog.Builder(this)
+                    .setTitle("Delete '${b.name}'?")
+                    .setPositiveButton("Delete") { _, _ ->
+                        CookieVault.delete(this, b.name)
+                        showCookieBackups()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+                true
+            }
+            col.addView(row)
+        }
+        if (backups.isNotEmpty()) {
+            col.addView(TextView(this).apply {
+                text = "Tap a backup to restore it · long-press to delete"
+                textSize = 13f; setTextColor(Color.parseColor("#8E8E93"))
+                setPadding(kxPad(12), kxPad(14), kxPad(12), kxPad(4))
+            })
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle("Cookie backups")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setNegativeButton("Close", null)
             .show()
     }
 
