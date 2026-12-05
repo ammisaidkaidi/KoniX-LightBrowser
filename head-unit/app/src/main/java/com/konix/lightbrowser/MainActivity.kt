@@ -438,10 +438,16 @@ class MainActivity : Activity() {
             }
             setImageBitmap(threeDotsBitmap(false))
             scaleType = ImageView.ScaleType.CENTER
-            contentDescription = "Show bars / menu"
+            contentDescription = "Tap: wheel. Long-press: show or hide bars"
             visibility = View.VISIBLE
             setOnClickListener { onHandleTap() }
-            setOnLongClickListener { showWheel(); true }
+            setOnLongClickListener {
+                // v1.8.29 (Achour's flip): long-press took over the
+                // old tap action — show/hide the bars. The wheel moved
+                // to the tap (see onHandleTap).
+                if (barsHidden) showBars() else hideBars()
+                true
+            }
         }
         frame.addView(semiBtn)
         updateHandleTint()
@@ -743,8 +749,10 @@ class MainActivity : Activity() {
         } catch (e: Exception) { /* the reporter must never crash the app */ }
     }
 
-    // Half-circle handle gestures (v1.8.14): a tap is held for
-    // 300 ms so a second fast tap can turn it into a double-tap.
+    // Half-circle handle gestures: a tap is held for 300 ms so a
+    // second fast tap can turn it into a double-tap (auto-hide mode).
+    // v1.8.29 (Achour's flip): single tap opens the Orbit wheel,
+    // long-press shows/hides the bars — swapped from v1.8.14/v1.8.28.
     private fun onHandleTap() {
         val pending = handleTapRunnable
         if (pending != null) {
@@ -755,7 +763,7 @@ class MainActivity : Activity() {
         }
         val r = Runnable {
             handleTapRunnable = null
-            if (barsHidden) showBars() else hideBars()
+            showWheel()
         }
         handleTapRunnable = r
         uiHandler.postDelayed(r, 300)

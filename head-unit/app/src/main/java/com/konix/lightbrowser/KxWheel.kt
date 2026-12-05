@@ -23,7 +23,7 @@ import kotlin.math.sqrt
 /**
  * The KoniX Orbit wheel, ported to the browser (v1.8.28) as an
  * on-demand plug-in: this view is only constructed when the wheel is
- * opened (long-press the handle), so it costs nothing at startup.
+ * opened (tap the handle), so it costs nothing at startup.
  *
  * Adapted from KoniX-Orbit's WheelView by Achour's pick: same 5-slice
  * geometry, same curved sector labels (his virtual-circle spec, kept
