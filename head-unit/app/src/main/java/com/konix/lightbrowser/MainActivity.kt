@@ -3119,6 +3119,7 @@ class MainActivity : Activity() {
     private var edgeFired = false
     private var edgeMaxDx = 0f
     private var edgeMaxDy = 0f
+    private var edgeMaxX = 0f
     private var edgeVerdict = ""
 
     // Live gesture debugger (v1.8.38, Achour's ask): a floating
@@ -3158,7 +3159,7 @@ class MainActivity : Activity() {
         val dx = e.x - edgeX0; val dy = e.y - edgeY0
         val elapsed = e.eventTime - edgeT0
         tv.text = "$head\ndx ${dx.toInt()}  dy ${dy.toInt()}  ${elapsed}ms" +
-            "\ndist ${if (dx >= w * 0.30f) "OK" else "NO"} (need ${(w * 0.30f).toInt()})" +
+            "\nreach ${if (e.x >= w * 0.40f) "OK" else "NO"} (x >= ${(w * 0.40f).toInt()})" +
             "\ndir ${if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) "OK" else "NO"} (|dx|>|dy|)" +
             "\ntime ${if (elapsed < 500) "OK" else "NO"} (<500ms)"
     }
@@ -3176,7 +3177,7 @@ class MainActivity : Activity() {
         if (!prefs.getBoolean("touch_viz", true)) return
         val frame = rootLayout ?: return
         val w = resources.displayMetrics.widthPixels.toFloat()
-        val strip = w * 0.03f
+        val strip = w * 0.30f
         val d = kxDp(36)
         val dot = View(this).apply {
             background = GradientDrawable().apply {
@@ -3213,7 +3214,7 @@ class MainActivity : Activity() {
         tv.removeCallbacks(vizHideRun)
         tv.visibility = View.VISIBLE
         tv.text = "DOWN x=${e.x.toInt()} y=${e.y.toInt()}" +
-            "\nstrip: x < ${strip.toInt()} -> ${if (e.x < strip) "INSIDE" else "OUTSIDE by ${(e.x - strip).toInt()}px"}"
+            "\nstart zone: x < ${strip.toInt()} -> ${if (e.x < strip) "INSIDE" else "OUTSIDE by ${(e.x - strip).toInt()}px"}"
         tv.postDelayed(vizHideRun, 2000)
     }
 
@@ -3226,9 +3227,12 @@ class MainActivity : Activity() {
         tv.postDelayed(edgeHideRun, 1600)
     }
 
-    /** Achour's smart left-edge swipe: starts in the leftmost 3% of
-     *  the screen width, travels at least 30% of the width
-     *  left-to-right, stays predominantly horizontal (|dx| > |dy|;
+    /** Achour's smart left-edge swipe (zones as percentages of the
+     *  CURRENT screen width, read per gesture — portable to any
+     *  screen and rotation-safe, per his word): starts in the
+     *  leftmost 30% (start zone), and fires when the finger reaches
+     *  the 40% line (end zone), moving left-to-right, staying
+     *  predominantly horizontal (|dx| > |dy|;
      *  the allowance was doubled in v1.8.38 at Achour's word — "Delta
      *  Y is too small, augment it"),
      *  and completes in under 500 ms. Every threshold is a percentage
@@ -3245,9 +3249,9 @@ class MainActivity : Activity() {
             val w = resources.displayMetrics.widthPixels.toFloat()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    edgeCandidate = e.x < w * 0.03f
+                    edgeCandidate = e.x < w * 0.30f
                     edgeFired = false
-                    edgeMaxDx = 0f; edgeMaxDy = 0f; edgeVerdict = ""
+                    edgeMaxDx = 0f; edgeMaxDy = 0f; edgeMaxX = e.x; edgeVerdict = ""
                     if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime; edgeDebugShow(); edgeDebugUpdate("EDGE SWIPE", e, w) }
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -3256,6 +3260,7 @@ class MainActivity : Activity() {
                         val dy = e.y - edgeY0
                         if (kotlin.math.abs(dx) > kotlin.math.abs(edgeMaxDx)) edgeMaxDx = dx
                         if (kotlin.math.abs(dy) > kotlin.math.abs(edgeMaxDy)) edgeMaxDy = dy
+                        if (e.x > edgeMaxX) edgeMaxX = e.x
                         edgeDebugUpdate("EDGE SWIPE", e, w)
                         val elapsed = e.eventTime - edgeT0
                         // v1.8.37 fix: NO early vertical disqualify.
@@ -3268,7 +3273,7 @@ class MainActivity : Activity() {
                         // their own: a vertical scroll can never
                         // reach dx >= 30% of the width with
                         // |dx| > 2|dy|.
-                        if (!edgeFired && dx >= w * 0.30f &&
+                        if (!edgeFired && e.x >= w * 0.40f &&
                             kotlin.math.abs(dx) > kotlin.math.abs(dy) && elapsed < 500) {
                             edgeFired = true
                             edgeVerdict = "OPENED"
@@ -3292,7 +3297,7 @@ class MainActivity : Activity() {
                             val why = when {
                                 edgeFired -> "OPENED"
                                 elapsed >= 500 -> "too slow (${elapsed}ms, limit 500)"
-                                edgeMaxDx < w * 0.30f -> "too short (dx=${edgeMaxDx.toInt()}px, need ${(w * 0.30f).toInt()}px)"
+                                edgeMaxX < w * 0.40f -> "didn't reach end zone (max x=${edgeMaxX.toInt()}px, need ${(w * 0.40f).toInt()}px)"
                                 else -> "too vertical (dx=${edgeMaxDx.toInt()} dy=${edgeMaxDy.toInt()})"
                             }
                             if (prefs.getBoolean("gesture_debug", true))
