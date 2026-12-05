@@ -19,6 +19,17 @@ import android.os.IBinder
  * nothing itself and holds no player — the page in the WebView is
  * the player; this service is the reason Android doesn't kill it.
  *
+ * v1.8.55 CRASH FIX: the first version built its notification
+ * (channel, PendingIntent, host lookup) inside one big try/catch
+ * in onStartCommand, with startForeground() at the END of it. When
+ * anything in that block threw on the head unit, startForeground
+ * was never reached, the exception was swallowed — and the system
+ * killed the app with ForegroundServiceDidNotStartInTimeException
+ * (his crash log, 2026-12-05 19:48). Now startForeground() runs
+ * FIRST, in onCreate, with a minimal notification that cannot
+ * fail; onStartCommand only upgrades the text and takes the
+ * locks, each in its own try/catch.
+ *
  * Honest limit: a page whose player checks page visibility can
  * still stop on its own — no app-side trick prevents that.
  */
@@ -29,28 +40,55 @@ class BgAudioService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    private fun makeNotification(text: String): Notification {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Background audio", NotificationManager.IMPORTANCE_LOW))
+        }
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+            else @Suppress("DEPRECATION") Notification.Builder(this)
+        return builder
+            .setContentTitle("KoniX Light Browser")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_speakerphone)
+            .setContentIntent(open)
+            .build()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        // The startForegroundService contract: this call must happen
+        // promptly and must not depend on anything that can throw.
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                val nm = getSystemService(NotificationManager::class.java)
-                nm?.createNotificationChannel(
-                    NotificationChannel(CHANNEL, "Background audio", NotificationManager.IMPORTANCE_LOW))
-            }
-            val open = PendingIntent.getActivity(this, 0,
-                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            startForeground(4253, makeNotification("Background audio"))
+        } catch (e: Exception) {
+            // Last-resort: a bare notification, no channel work, no
+            // PendingIntent — startForeground must still be reached.
+            try {
+                @Suppress("DEPRECATION")
+                val bare = Notification.Builder(this)
+                    .setContentTitle("KoniX Light Browser")
+                    .setContentText("Background audio")
+                    .setSmallIcon(android.R.drawable.stat_sys_speakerphone)
+                    .build()
+                startForeground(4253, bare)
+            } catch (e2: Exception) { }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Upgrade the notification with the site's name (best effort;
+        // the service is already foreground from onCreate).
+        try {
             val host = intent?.getStringExtra("url")?.let {
                 try { android.net.Uri.parse(it).host } catch (e: Exception) { null }
             }
-            val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
-                else @Suppress("DEPRECATION") Notification.Builder(this)
-            val notif = builder
-                .setContentTitle("KoniX Light Browser")
-                .setContentText("Background audio" + if (host != null) " — $host" else "")
-                .setSmallIcon(android.R.drawable.stat_sys_speakerphone)
-                .setContentIntent(open)
-                .build()
-            startForeground(4253, notif)
+            startForeground(4253, makeNotification(
+                "Background audio" + if (host != null) " — $host" else ""))
         } catch (e: Exception) { }
         // Layer B (v1.8.54): with the screen off the CPU and the
         // Wi-Fi radio sleep — a partial wake lock and a wifi lock
