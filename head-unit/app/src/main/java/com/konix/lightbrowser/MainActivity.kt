@@ -2690,17 +2690,36 @@ class MainActivity : Activity() {
             for (sub in childGroups(gid)) walk(sub.id, label + " / ")
         }
         walk(0L, "")
-        val names = (all.map { it.second } + "+ New group...").toTypedArray()
+        val names = (all.map { it.second } + "+ New group..." +
+            "+ New group with current tab").toTypedArray()
         AlertDialog.Builder(this).setTitle("Open in group...").setItems(names) { _, which ->
-            if (which == all.size) {
-                promptGroupName("New group", "") { name ->
-                    val g = KxGroup(nextGroupId++, name, 0L)
-                    tabGroups.add(g)
-                    saveTabs()
-                    openLinkInNewTab(url, g.id)
+            when {
+                which < all.size -> openLinkInNewTab(url, all[which].first)
+                which == all.size -> {
+                    promptGroupName("New group", "") { name ->
+                        val g = KxGroup(nextGroupId++, name, 0L)
+                        tabGroups.add(g)
+                        saveTabs()
+                        openLinkInNewTab(url, g.id)
+                    }
                 }
-            } else {
-                openLinkInNewTab(url, all[which].first)
+                else -> {
+                    // v1.8.51 (Achour): a fresh group that takes the
+                    // CURRENT tab in with the new one.
+                    val cur = activeTab
+                    if (cur == null) {
+                        openLinkInNewTab(url, 0L)
+                    } else if (tabs.size >= 12) {
+                        Toast.makeText(this, "12 tabs maximum", Toast.LENGTH_SHORT).show()
+                    } else {
+                        promptGroupName("New group", "") { name ->
+                            val g = KxGroup(nextGroupId++, name, 0L)
+                            tabGroups.add(g)
+                            cur.groupId = g.id
+                            openLinkInNewTab(url, g.id)
+                        }
+                    }
+                }
             }
         }.show()
     }
