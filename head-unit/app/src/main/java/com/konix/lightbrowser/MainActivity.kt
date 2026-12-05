@@ -2533,6 +2533,12 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Gesture debugger: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
+                "Touch visualizer: ${if (prefs.getBoolean("touch_viz", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("touch_viz", true)
+                    prefs.edit().putBoolean("touch_viz", on).apply()
+                    Toast.makeText(this, "Touch visualizer: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -3157,6 +3163,60 @@ class MainActivity : Activity() {
             "\ntime ${if (elapsed < 500) "OK" else "NO"} (<500ms)"
     }
 
+    // Touch visualizer (v1.8.39, Achour's measurement build): EVERY
+    // touch-down draws a dot at the exact reported contact point and
+    // a readout with the coordinates plus the verdict against the
+    // gesture's 3% strip — so we learn where this unit's digitiser
+    // actually reports an edge touch, instead of guessing.
+    private var vizView: TextView? = null
+    private val vizDots = ArrayList<View>()
+    private val vizHideRun = Runnable { vizView?.visibility = View.GONE }
+
+    private fun showTouchViz(e: MotionEvent) {
+        if (!prefs.getBoolean("touch_viz", true)) return
+        val frame = rootLayout ?: return
+        val w = resources.displayMetrics.widthPixels.toFloat()
+        val strip = w * 0.03f
+        val d = kxDp(36)
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFFFF5722.toInt())
+                setStroke(3, Color.WHITE)
+            }
+            layoutParams = FrameLayout.LayoutParams(d, d).apply {
+                leftMargin = (e.x - d / 2).toInt(); topMargin = (e.y - d / 2).toInt()
+            }
+            isClickable = false; isFocusable = false
+        }
+        frame.addView(dot)
+        vizDots.add(dot)
+        while (vizDots.size > 12) { val old = vizDots.removeAt(0); frame.removeView(old) }
+        dot.postDelayed({ frame.removeView(dot); vizDots.remove(dot) }, 900)
+        var tv = vizView
+        if (tv == null) {
+            tv = TextView(this).apply {
+                textSize = 14f; setTextColor(Color.WHITE)
+                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = kxDp(10).toFloat()
+                    setColor(0xD9111318.toInt())
+                }
+                layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.RIGHT).apply {
+                    rightMargin = kxPad(16); topMargin = kxPad(16)
+                }
+                isClickable = false; isFocusable = false
+            }
+            frame.addView(tv)
+            vizView = tv
+        }
+        tv.removeCallbacks(vizHideRun)
+        tv.visibility = View.VISIBLE
+        tv.text = "DOWN x=${e.x.toInt()} y=${e.y.toInt()}" +
+            "\nstrip: x < ${strip.toInt()} -> ${if (e.x < strip) "INSIDE" else "OUTSIDE by ${(e.x - strip).toInt()}px"}"
+        tv.postDelayed(vizHideRun, 2000)
+    }
+
     private fun edgeDebugFinal(verdict: String, e: MotionEvent, w: Float) {
         if (!prefs.getBoolean("gesture_debugger", true)) return
         edgeDebugShow()
@@ -3180,6 +3240,7 @@ class MainActivity : Activity() {
      *  the same touch. Disabled while the URL editor or the wheel is
      *  open (their touches are not the page's). */
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) showTouchViz(e)
         if (popupField == null && wheelView == null && leftMenuView == null) {
             val w = resources.displayMetrics.widthPixels.toFloat()
             when (e.actionMasked) {
