@@ -68,6 +68,13 @@ class MainActivity : Activity() {
                 // the kx.* promise API, not just raw window.KoniX.
                 if (bridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
                 if (locBridgeOn) { try { v?.evaluateJavascript(LocHub.SHIM_JS, null) } catch (e: Exception) { } }
+                // Background YouTube (v1.8.54, layer A of the
+                // analysis): with background audio ON, YouTube
+                // pages are told they stay visible, so the mobile
+                // player never fires its background pause.
+                if (prefs.getBoolean("bg_audio", false) && isYouTubeHost(url)) {
+                    try { v?.evaluateJavascript(VIS_SPOOF_JS, null) } catch (e: Exception) { }
+                }
                 v?.let { runEarlyScripts(it, url) }
             }
         }
@@ -2649,6 +2656,12 @@ class MainActivity : Activity() {
         } catch (e: Exception) { }
     }
 
+    private fun isYouTubeHost(url: String): Boolean {
+        val h = try { android.net.Uri.parse(url).host?.lowercase() } catch (e: Exception) { null } ?: return false
+        return h == "youtube.com" || h.endsWith(".youtube.com") ||
+            h == "youtu.be" || h.endsWith(".youtu.be")
+    }
+
     private fun effectiveDesktop(host: String): Boolean =
         if (prefs.contains("ua_site_$host")) prefs.getBoolean("ua_site_$host", false)
         else prefs.getBoolean("desktop_ua", false)
@@ -4714,6 +4727,28 @@ fun konixBtn(b: Button) {
     b.minHeight = (48 * d).toInt()
     b.setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (10 * d).toInt())
 }
+
+/** Visibility spoof for background YouTube (v1.8.54): freezes the
+ *  page's visibility at "visible" and swallows visibilitychange in
+ *  the capture phase, before the player's own listener sees it.
+ *  Injected at page start (the same point as the other early
+ *  scripts) on YouTube hosts only, and only while the background
+ *  audio toggle is ON. */
+private val VIS_SPOOF_JS = """
+(function(){
+  try {
+    var vis = { get: function(){ return 'visible'; }, configurable: true };
+    var hid = { get: function(){ return false; }, configurable: true };
+    Object.defineProperty(document, 'visibilityState', vis);
+    Object.defineProperty(document, 'webkitVisibilityState', vis);
+    Object.defineProperty(document, 'hidden', hid);
+    Object.defineProperty(document, 'webkitHidden', hid);
+    var block = function(e){ e.stopImmediatePropagation(); };
+    document.addEventListener('visibilitychange', block, true);
+    document.addEventListener('webkitvisibilitychange', block, true);
+  } catch(e) { }
+})();
+""".trimIndent()
 
 /** Small built-in ad/tracker blocklist — suffix match on the request host. */
 private object AdBlock {

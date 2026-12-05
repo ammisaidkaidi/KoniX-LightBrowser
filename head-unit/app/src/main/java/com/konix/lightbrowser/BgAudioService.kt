@@ -24,6 +24,9 @@ import android.os.IBinder
  */
 class BgAudioService : Service() {
 
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -49,7 +52,34 @@ class BgAudioService : Service() {
                 .build()
             startForeground(4253, notif)
         } catch (e: Exception) { }
+        // Layer B (v1.8.54): with the screen off the CPU and the
+        // Wi-Fi radio sleep — a partial wake lock and a wifi lock
+        // are what keep the stream decoding and flowing. Both are
+        // released when the service stops (on return to the app).
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(android.os.PowerManager::class.java)
+                wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "konix:bg-audio")
+            }
+            if (wakeLock?.isHeld != true) wakeLock?.acquire()
+        } catch (e: Exception) { }
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL, "konix:bg-audio")
+            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        } catch (e: Exception) { }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) { }
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (e: Exception) { }
+        wakeLock = null
+        wifiLock = null
+        super.onDestroy()
     }
 
     companion object {
