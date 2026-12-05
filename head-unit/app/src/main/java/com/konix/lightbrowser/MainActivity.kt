@@ -282,6 +282,57 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---- Tab state persistence (v1.8.44) ----
+    // A tab's WebView state — its back/forward history with each
+    // page's scroll position and form contents — is parcelled to a
+    // small file per tab, so an app restart restores the PREVIOUS
+    // STATE instead of reloading the last URL. This is what makes a
+    // keep-alive tab truly survive a restart. Checkpointed from
+    // onPause/onDestroy; never written in private mode.
+    private fun tabStateFile(id: Long) = java.io.File(filesDir, "tabstate_$id.bin")
+
+    private fun writeTabState(id: Long, b: android.os.Bundle) {
+        try {
+            val p = android.os.Parcel.obtain()
+            b.writeToParcel(p, 0)
+            val bytes = p.marshall()
+            p.recycle()
+            tabStateFile(id).writeBytes(bytes)
+        } catch (e: Exception) { }
+    }
+
+    private fun loadTabState(id: Long): android.os.Bundle? {
+        val f = tabStateFile(id)
+        if (!f.exists()) return null
+        return try {
+            val bytes = f.readBytes()
+            val p = android.os.Parcel.obtain()
+            p.unmarshall(bytes, 0, bytes.size)
+            p.setDataPosition(0)
+            val b = android.os.Bundle.CREATOR.createFromParcel(p)
+            p.recycle()
+            b
+        } catch (e: Exception) { null }
+    }
+
+    private fun checkpointTabStates() {
+        if (prefs.getBoolean("private_mode", false)) return
+        for (t in tabs) {
+            try {
+                val live = t.view ?: if (t == activeTab && t == sharedTab) sharedWeb else null
+                if (live != null) {
+                    live.url?.let { t.url = it }
+                    val b = android.os.Bundle()
+                    live.saveState(b)
+                    writeTabState(t.id, b)
+                } else {
+                    t.bundle?.let { writeTabState(t.id, it) }
+                }
+            } catch (e: Exception) { }
+        }
+        saveTabs()
+    }
+
     private fun loadGroups() {
         tabGroups.clear()
         val raw = prefs.getString("tab_groups", null) ?: return
@@ -350,9 +401,10 @@ class MainActivity : Activity() {
         }
         if (freshLoad && tab.view == null && target === sharedWeb) {
             sharedTab = tab
-            val b = tab.bundle
+            val b = tab.bundle ?: loadTabState(tab.id)
             if (b != null) {
-                try { sharedWeb.restoreState(b) } catch (e: Exception) { sharedWeb.loadUrl(tab.url) }
+                try { if (sharedWeb.restoreState(b) == null) sharedWeb.loadUrl(tab.url) }
+                catch (e: Exception) { sharedWeb.loadUrl(tab.url) }
             } else sharedWeb.loadUrl(tab.url)
         }
         try { updateUrlDisplay(target.url ?: tab.url) } catch (e: Exception) { }
@@ -386,9 +438,10 @@ class MainActivity : Activity() {
         wv.layoutParams = FrameLayout.LayoutParams(-1, -1)
         tabStack.addView(wv)
         tab.view = wv
-        val b = tab.bundle
+        val b = tab.bundle ?: loadTabState(tab.id)
         if (b != null) {
-            try { wv.restoreState(b) } catch (e: Exception) { wv.loadUrl(tab.url) }
+            try { if (wv.restoreState(b) == null) wv.loadUrl(tab.url) }
+            catch (e: Exception) { wv.loadUrl(tab.url) }
         } else wv.loadUrl(tab.url)
         return wv
     }
@@ -422,6 +475,7 @@ class MainActivity : Activity() {
 
     private fun closeTab(tab: KxTab) {
         val wasActive = tab == activeTab
+        try { tabStateFile(tab.id).delete() } catch (e: Exception) { }
         if (tab.view != null) suspendTab(tab)
         if (tab == sharedTab) sharedTab = null
         tabs.remove(tab)
@@ -3752,6 +3806,7 @@ class MainActivity : Activity() {
         if (BtSync.uiHost === this) BtSync.uiHost = null
         activityResumed = false
         if (::web.isInitialized) {
+            try { checkpointTabStates() } catch (e: Exception) { }
             web.onPause()
             // v1.8.16 (his speed pick 4): freeze the page's timers too,
             // so a hidden page stops eating CPU (e.g. while Android
@@ -3794,6 +3849,7 @@ class MainActivity : Activity() {
         }
     }
     override fun onDestroy() {
+        try { checkpointTabStates() } catch (e: Exception) { }
         applyAutoClearSites()
         if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").remove("visits_last_url").apply()
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
