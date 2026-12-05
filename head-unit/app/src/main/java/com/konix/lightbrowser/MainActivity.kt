@@ -2461,6 +2461,35 @@ class MainActivity : Activity() {
      *  Nothing is migrated; this is one door to the same rooms.
      *  Changes that only take effect on a fresh load reload the
      *  page when the panel closes. */
+    /** Default handler for YouTube links (v1.8.61, Achour):
+     *  Android never lets an app grant ITSELF default status, so
+     *  this opens the system's per-app "Open by default" page for
+     *  KoniX — the best available intent wins, with fallbacks for
+     *  ROMs that strip pages. The manifest's YouTube host filter
+     *  is what the system offers/remembers there. */
+    private fun openYouTubeDefaultSettings() {
+        val candidates = listOf(
+            Intent(android.provider.Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS,
+                android.net.Uri.parse("package:$packageName")),
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:$packageName")),
+            Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                Toast.makeText(this,
+                    "On the system page: turn ON 'Open supported links' and check youtube.com + youtu.be. " +
+                    "On older systems: tap a YouTube link in any app, choose KoniX, then 'Always'.",
+                    Toast.LENGTH_LONG).show()
+                return
+            } catch (e: Exception) { }
+        }
+        Toast.makeText(this,
+            "No settings page found — open Settings > Apps > KoniX Light Browser > Open by default and enable youtube.com + youtu.be",
+            Toast.LENGTH_LONG).show()
+    }
+
     /** Handle radius settings (v1.8.60, Achour): one slider per
      *  orientation, 3–15 mm in half-millimetre steps, default
      *  6 mm. Changes apply live (arrangeLayout re-runs behind the
@@ -3774,6 +3803,7 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Background audio " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
+                "Open YouTube links in KoniX..." to { openYouTubeDefaultSettings() },
                 "Block screenshots & recording: ${if (prefs.getBoolean("secure_screen", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("secure_screen", true)
                     prefs.edit().putBoolean("secure_screen", on).apply()
