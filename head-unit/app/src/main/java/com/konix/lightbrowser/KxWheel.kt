@@ -245,7 +245,13 @@ class KxWheelView(
         if (r > radius) return HIT_OUTSIDE
         if (r < radius * 0.36f) return HIT_CENTER
         val ang = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble()))
-        val rel = (ang - (270 - 36) + 360) % 360
+        // Slice 0 starts at 270-36 = 234 deg. Normalize into
+        // [0, 360) with a double remainder: Kotlin's % keeps the
+        // dividend's sign, and slice 4's left half (atan2 angles
+        // -180..-127) used to stay negative here and collapse to
+        // slice 0 — tapping the fifth slice (or its icon) opened
+        // the first slice's action (bug reported 2026-12-05).
+        val rel = ((ang - 234.0) % 360.0 + 360.0) % 360.0
         return (rel / 72.0).toInt()
     }
 
