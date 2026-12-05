@@ -606,6 +606,14 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var rootLayout: FrameLayout
     private var semiBtn: ImageButton? = null
+    // Handle drag (v1.8.60): the handle slides along the bottom
+    // edge; its centre position is saved as a fraction of the
+    // screen width (pref handle_pos, default centred).
+    private var handleDownX = 0f
+    private var handleDownY = 0f
+    private var handleStartLeft = 0
+    private var handleDragging = false
+    private var handleMoved = false
     private var overlayCol: LinearLayout? = null
     private var handleTapRunnable: Runnable? = null
     private var activityResumed: Boolean = false
@@ -857,8 +865,48 @@ class MainActivity : Activity() {
                 // v1.8.29 (Achour's flip): long-press took over the
                 // old tap action — show/hide the bars. The wheel moved
                 // to the tap (see onHandleTap).
+                if (handleDragging || handleMoved) return@setOnLongClickListener true
                 if (barsHidden) showBars() else hideBars()
                 true
+            }
+            // v1.8.60 (Achour): the handle is movable — drag it
+            // along the bottom edge and the position is saved.
+            // A drag consumes the release so no tap fires after it.
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        handleDownX = e.rawX; handleDownY = e.rawY
+                        handleDragging = false
+                        handleStartLeft = (v.layoutParams as? FrameLayout.LayoutParams)?.leftMargin ?: 0
+                        false
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - handleDownX
+                        val dy = e.rawY - handleDownY
+                        if (!handleDragging && (kotlin.math.abs(dx) > 12f || kotlin.math.abs(dy) > 12f)) handleDragging = true
+                        if (handleDragging) {
+                            val pw = (v.parent as? View)?.width ?: resources.displayMetrics.widthPixels
+                            val nl = (handleStartLeft + dx).toInt().coerceIn(0, (pw - v.width).coerceAtLeast(0))
+                            val lp = v.layoutParams as? FrameLayout.LayoutParams
+                            if (lp != null && lp.leftMargin != nl) { lp.leftMargin = nl; v.layoutParams = lp }
+                            true
+                        } else false
+                    }
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                        if (handleDragging) {
+                            handleDragging = false
+                            handleMoved = true
+                            val pw = (v.parent as? View)?.width ?: resources.displayMetrics.widthPixels
+                            val lp = v.layoutParams as? FrameLayout.LayoutParams
+                            if (lp != null && pw > 0) {
+                                val frac = ((lp.leftMargin + v.width / 2f) / pw).coerceIn(0f, 1f)
+                                prefs.edit().putFloat("handle_pos", frac).apply()
+                            }
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
             }
         }
         frame.addView(semiBtn)
@@ -1167,6 +1215,7 @@ class MainActivity : Activity() {
     // v1.8.29 (Achour's flip): single tap opens the Orbit wheel,
     // long-press shows/hides the bars — swapped from v1.8.14/v1.8.28.
     private fun onHandleTap() {
+        if (handleMoved) { handleMoved = false; return }
         val pending = handleTapRunnable
         if (pending != null) {
             uiHandler.removeCallbacks(pending)
@@ -1333,24 +1382,25 @@ class MainActivity : Activity() {
             }
         }
         // The half-circle handle rules both orientations now; it must
-        // stay above the bars it summons. Landscape (v1.8.59,
-        // Achour's spec): a true half-circle of radius 1.2 cm,
-        // physically sized via xdpi — height = radius, width =
-        // diameter. Portrait keeps its settled dp size (115x58).
+        // stay above the bars it summons. Size (v1.8.60, Achour):
+        // a true half-circle whose radius is a PHYSICAL size from
+        // settings — pref handle_r_land / handle_r_port in
+        // millimetres, default 6 mm, via cmToPx/xdpi; height =
+        // radius, width = diameter. Position: the saved fraction
+        // of the screen width (pref handle_pos, default centred),
+        // applied as a left margin from the bottom-start corner.
         if (::rootLayout.isInitialized) {
-            val bw: Int
-            val bh: Int
-            if (land) {
-                bh = cmToPx(1.2f).toInt().coerceAtLeast(1)
-                bw = bh * 2
-            } else {
-                bw = kxDp(115); bh = kxDp(58)
-            }
+            val rMm = prefs.getFloat(if (land) "handle_r_land" else "handle_r_port", 6f)
+            val bh = cmToPx(rMm / 10f).toInt().coerceAtLeast(1)
+            val bw = bh * 2
+            val screenW = resources.displayMetrics.widthPixels
+            val frac = prefs.getFloat("handle_pos", 0.5f).coerceIn(0f, 1f)
+            val left = (frac * screenW - bw / 2f).toInt().coerceIn(0, (screenW - bw).coerceAtLeast(0))
             semiBtn?.layoutParams = FrameLayout.LayoutParams(bw, bh,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                Gravity.BOTTOM or Gravity.LEFT).apply { leftMargin = left }
             (semiBtn?.background as? GradientDrawable)?.cornerRadii =
                 floatArrayOf(bh.toFloat(), bh.toFloat(), bh.toFloat(), bh.toFloat(), 0f, 0f, 0f, 0f)
-            semiBtn?.setImageBitmap(if (land) threeDotsBitmapPx(bh) else threeDotsBitmap(true))
+            semiBtn?.setImageBitmap(threeDotsBitmapPx(bh))
             semiBtn?.visibility = View.VISIBLE
             semiBtn?.bringToFront()
         }
@@ -2411,6 +2461,57 @@ class MainActivity : Activity() {
      *  Nothing is migrated; this is one door to the same rooms.
      *  Changes that only take effect on a fresh load reload the
      *  page when the panel closes. */
+    /** Handle radius settings (v1.8.60, Achour): one slider per
+     *  orientation, 3–15 mm in half-millimetre steps, default
+     *  6 mm. Changes apply live (arrangeLayout re-runs behind the
+     *  dialog) and persist as millimetre floats. The neutral
+     *  button re-centres the movable handle. */
+    private fun showHandleRadius() {
+        val landMm = prefs.getFloat("handle_r_land", 6f)
+        val portMm = prefs.getFloat("handle_r_port", 6f)
+        fun mmToProgress(mm: Float) = ((mm - 3f) / 0.5f).toInt().coerceIn(0, 24)
+        fun progressToMm(pr: Int) = 3f + 0.5f * pr
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+        }
+        fun row(label: String, mm: Float, onChange: (Float) -> Unit): LinearLayout {
+            val r = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val tv = TextView(this).apply {
+                text = "$label: ${"%.1f".format(mm)} mm"; textSize = 15f; setTextColor(Color.WHITE)
+            }
+            val sb = android.widget.SeekBar(this).apply {
+                max = 24; progress = mmToProgress(mm)
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb2: android.widget.SeekBar?, pr: Int, fromUser: Boolean) {
+                        val v = progressToMm(pr)
+                        tv.text = "$label: ${"%.1f".format(v)} mm"
+                        onChange(v)
+                    }
+                    override fun onStartTrackingTouch(sb2: android.widget.SeekBar?) { }
+                    override fun onStopTrackingTouch(sb2: android.widget.SeekBar?) { }
+                })
+            }
+            r.addView(tv)
+            r.addView(sb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            return r
+        }
+        col.addView(row("Landscape radius", landMm) { v ->
+            prefs.edit().putFloat("handle_r_land", v).apply(); arrangeLayout()
+        })
+        col.addView(row("Portrait radius", portMm) { v ->
+            prefs.edit().putFloat("handle_r_port", v).apply(); arrangeLayout()
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Handle radius (default 6.0 mm)")
+            .setView(col)
+            .setNeutralButton("Centre the handle") { _, _ ->
+                prefs.edit().putFloat("handle_pos", 0.5f).apply(); arrangeLayout()
+            }
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
     private fun showSiteSettings() {
         val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
         if (host == null) { Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show(); return }
@@ -3581,6 +3682,7 @@ class MainActivity : Activity() {
             ),
             listOf(
                 "Interface size..." to { showUiSize() },
+                "Handle radius..." to { showHandleRadius() },
                 "Prevent Maps app opening: ${onOffDefault("block_maps_app")}" to {
                     val on = !prefs.getBoolean("block_maps_app", true)
                     prefs.edit().putBoolean("block_maps_app", on).apply()
