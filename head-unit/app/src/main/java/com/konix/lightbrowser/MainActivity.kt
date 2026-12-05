@@ -53,14 +53,11 @@ class MainActivity : Activity() {
     private var activityResumed: Boolean = false
     private lateinit var contentRoot: LinearLayout
     private lateinit var barView: LinearLayout
-    private lateinit var quickView: LinearLayout
     private var popupField: EditText? = null
     private var origUA: String = ""
     private var lastFind: String = ""
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
-    private val quickBtns = mutableListOf<ImageButton>()
-
     private val HOME = "https://duckduckgo.com/html/"
     private val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     private val REQ_VOICE = 4242
@@ -201,6 +198,13 @@ class MainActivity : Activity() {
             // request — 22dp bitmaps shown at natural size (CENTER).
             setImageDrawable(Icons.get(this@MainActivity, kind, 22))
             scaleType = ImageView.ScaleType.CENTER
+            // UI audit G2 (v1.8.30): icon-only buttons need a spoken
+            // label for accessibility.
+            contentDescription = when (kind) {
+                Icons.Kind.BACK -> "Back"
+                Icons.Kind.FWD -> "Forward"
+                else -> kind.name
+            }
             setOnClickListener { action() }
         }
         urlBar = TextView(this).apply {
@@ -230,25 +234,9 @@ class MainActivity : Activity() {
             setOnClickListener { web.reload() }
         })
 
-        // --- Quick bar: editable speed dial (long-press a button to change it) ---
-        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(kxPad(8),0,kxPad(8),kxPad(8)) }
-        for (i in quickDefaults.indices) {
-            val b = ImageButton(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginEnd = kxPad(6) }
-                setBackgroundColor(Color.TRANSPARENT)
-                // v1.8.2: quick icons at exactly 35dp (Achour's spec) —
-                // a 35dp bitmap at natural size (CENTER), so what he asked
-                // for is what is displayed, independent of button size.
-                scaleType = ImageView.ScaleType.CENTER
-                // v1.8.3: extra breathing room above/below the quick icons.
-                setPadding(kxPad(1), kxPad(5), kxPad(6), kxPad(5))
-                setImageDrawable(Icons.get(this@MainActivity, quickIcons[i], 35))
-                contentDescription = quickLabel(i)
-                setOnClickListener { web.loadUrl(quickUrl(i)) }
-                setOnLongClickListener { editQuick(i); true }
-            }
-            quickBtns.add(b); quick.addView(b)
-        }
+        // The quick bar is GONE (v1.8.31, Achour's word): the 5 quick
+        // sites live in the Orbit wheel now (level 2). Their data —
+        // quickDefaults / quickLabel / quickUrl / editQuick — stays.
 
         // --- WebView (creation can throw on units with a broken provider) ---
         try {
@@ -411,7 +399,7 @@ class MainActivity : Activity() {
             }
         }
 
-        contentRoot = root; barView = bar; quickView = quick
+        contentRoot = root; barView = bar
         // Renderer importance (v1.8.12): keep the page process bound so
         // Android's memory killer doesn't evict it on the 2 GB unit —
         // an evicted renderer means the page reloads from zero.
@@ -487,10 +475,10 @@ class MainActivity : Activity() {
     }
 
     // ---------- orientation layouts (v1.3.8) ----------
-    // Portrait: current layout (bar on top, quick row under it).
-    // Landscape: bar moves to the BOTTOM, quick shortcuts become a vertical
-    // rail on the RIGHT, WebView fills the rest. The same views are simply
-    // re-parented, so the page never reloads on rotation.
+    // Portrait: bar on top. Landscape: bar moves to the BOTTOM,
+    // WebView fills the rest (the quick rail is gone since v1.8.31).
+    // The same views are simply re-parented, so the page never
+    // reloads on rotation.
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (::web.isInitialized && ::contentRoot.isInitialized) arrangeLayout()
@@ -821,8 +809,6 @@ class MainActivity : Activity() {
             val child = Color.parseColor("#30D5C8")
             barView.foreground = stroke(container)
             for (i in 0 until barView.childCount) barView.getChildAt(i).foreground = stroke(child)
-            quickView.foreground = stroke(container)
-            for (i in 0 until quickView.childCount) quickView.getChildAt(i).foreground = stroke(child)
             semiBtn?.foreground = stroke(Color.parseColor("#FFD60A"))
             overlayCol?.foreground = stroke(container)
         } catch (e: Exception) { }
@@ -846,7 +832,7 @@ class MainActivity : Activity() {
         // FLOAT over the page (show/hide costs no reflow); OFF = the
         // bars are DOCKED in the layout and stay put.
         val floating = prefs.getBoolean("autohide", true)
-        listOf(barView, quickView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        listOf(barView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
         contentRoot.removeAllViews()
         if (::rootLayout.isInitialized) overlayCol?.let { rootLayout.removeView(it) }
         barView.layoutParams = LinearLayout.LayoutParams(-1, -2)
@@ -856,44 +842,20 @@ class MainActivity : Activity() {
         // docked bars sit on the root's own black, so theirs is off.
         val back = if (floating) Color.parseColor("#0B0B0D") else Color.TRANSPARENT
         barView.setBackgroundColor(back)
-        quickView.setBackgroundColor(back)
         if (land) {
-            quickView.orientation = LinearLayout.VERTICAL
-            quickView.setPadding(0, kxPad(16), 0, kxPad(16))
-            for (b in quickBtns) {
-                b.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = kxPad(6) }
-            }
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
                 contentRoot.addView(web)
-                quickView.layoutParams = FrameLayout.LayoutParams(kxDp(116), -1, Gravity.LEFT)
                 barView.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
-                rootLayout.addView(quickView)
                 rootLayout.addView(barView)
             } else {
                 // Docked landscape (also the first-pass parking layout
                 // during onCreate, before the frame exists).
-                quickView.layoutParams = LinearLayout.LayoutParams(kxDp(116), -1)
-                val webCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
-                }
-                webCol.addView(progBar); webCol.addView(web)
-                val upper = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                }
-                upper.addView(quickView); upper.addView(webCol)
-                contentRoot.addView(upper)
+                contentRoot.addView(progBar)
+                contentRoot.addView(web)
                 contentRoot.addView(barView)
             }
         } else {
-            quickView.orientation = LinearLayout.HORIZONTAL
-            quickView.setPadding(kxPad(8), 0, kxPad(8), kxPad(8))
-            quickView.layoutParams = LinearLayout.LayoutParams(-1, -2)
-            for (b in quickBtns) {
-                b.layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginEnd = kxPad(6) }
-            }
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
                 contentRoot.addView(web)
@@ -902,12 +864,10 @@ class MainActivity : Activity() {
                 }.also { overlayCol = it }
                 col.removeAllViews()
                 col.addView(barView)
-                col.addView(quickView)
                 col.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.TOP)
                 rootLayout.addView(col)
             } else {
                 contentRoot.addView(barView)
-                contentRoot.addView(quickView)
                 contentRoot.addView(progBar)
                 contentRoot.addView(web)
             }
@@ -1494,10 +1454,11 @@ class MainActivity : Activity() {
         wheelView = null
     }
 
-    /** Level 1: the 5 quick sites (same labels/URLs/icons as the
-     *  quick bar). Centre tap: level 2 — Menu, Bookmarks, Downloads,
-     *  History, Scripts (Achour's order). Long-press a site slice
-     *  edits it, like the bar. */
+    /** Level 1: Menu, Bookmarks, Downloads, History, Scripts
+     *  (Achour's order). Centre tap: level 2 — the 5 quick sites,
+     *  which live only here since the bar was removed (v1.8.31, the
+     *  same build that flipped the levels at his word). Long-press
+     *  a site slice edits it. */
     private fun showWheel(level: Int = 1) {
         closeWheel()
         val frame = rootLayout ?: return
@@ -1507,10 +1468,6 @@ class MainActivity : Activity() {
         val icons: Array<android.graphics.Bitmap?>
         val center: android.graphics.Bitmap?
         if (level == 1) {
-            labels = Array(5) { quickLabel(it) }
-            icons = Array(5) { Icons.get(this, quickIcons[it], 64).bitmap }
-            center = Icons.get(this, Icons.Kind.MENU, 64).bitmap
-        } else {
             labels = arrayOf("Menu", "Bookmarks", "Downloads", "History", "Scripts")
             icons = arrayOf(
                 Icons.get(this, Icons.Kind.MENU, 64).bitmap,
@@ -1518,13 +1475,17 @@ class MainActivity : Activity() {
                 Icons.get(this, Icons.Kind.DOWN, 64).bitmap,
                 Icons.get(this, Icons.Kind.HISTORY, 64).bitmap,
                 Icons.get(this, Icons.Kind.CODE, 64).bitmap)
-            center = Icons.get(this, Icons.Kind.BACK, 64).bitmap
+            center = Icons.get(this, Icons.Kind.HOME, 64).bitmap
+        } else {
+            labels = Array(5) { quickLabel(it) }
+            icons = Array(5) { Icons.get(this, quickIcons[it], 64).bitmap }
+            center = Icons.get(this, Icons.Kind.MENU, 64).bitmap
         }
         val wheel = KxWheelView(this, w / 2f, h / 2f, kotlin.math.min(w, h) * 0.46f, 0, labels, icons, center)
         wheel.listener = object : KxWheelView.Listener {
             override fun onSliceTap(slice: Int) {
                 closeWheel()
-                if (level == 1) {
+                if (level == 2) {
                     if (::web.isInitialized) web.loadUrl(quickUrl(slice))
                 } else when (slice) {
                     0 -> showMenu()
@@ -1535,7 +1496,7 @@ class MainActivity : Activity() {
                 }
             }
             override fun onSliceLongPress(slice: Int) {
-                if (level == 1) { closeWheel(); editQuick(slice) }
+                if (level == 2) { closeWheel(); editQuick(slice) }
             }
             override fun onCenterTap() { showWheel(if (level == 1) 2 else 1) }
             override fun onCenterLongPress() { }
@@ -1983,14 +1944,12 @@ class MainActivity : Activity() {
         if (customView != null || !::barView.isInitialized) return
         barsHidden = true
         barView.visibility = View.GONE
-        quickView.visibility = View.GONE
     }
 
     private fun showBars() {
         if (!::barView.isInitialized) return
         barsHidden = false
         barView.visibility = View.VISIBLE
-        quickView.visibility = View.VISIBLE
         scheduleHide()
     }
 
@@ -2542,7 +2501,7 @@ class MainActivity : Activity() {
     // ---------- interface size simulator (v1.8.19) ----------
     /** Achour asked for an in-app simulator instead of a fixed scale:
      *  two sliders (element size, padding) with a live miniature preview
-     *  of the bar + quick row. Apply saves ui_scale / ui_pad_scale and
+     *  of the bar. Apply saves ui_scale / ui_pad_scale and
      *  recreates the activity so every screen picks the values up. Each
      *  device keeps its own values. */
     private fun showUiSize() {
@@ -2998,6 +2957,12 @@ fun konixBtn(b: Button) {
         setColor(Color.parseColor("#2C2C2E"))
         cornerRadius = 14f
     }
+    // UI audit G3 (v1.8.30): guarantee the 48dp touch-target minimum
+    // explicitly instead of inheriting whatever height the head
+    // unit's framework theme gives a stock button.
+    val d = b.resources.displayMetrics.density
+    b.minHeight = (48 * d).toInt()
+    b.setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (10 * d).toInt())
 }
 
 /** Small built-in ad/tracker blocklist — suffix match on the request host. */

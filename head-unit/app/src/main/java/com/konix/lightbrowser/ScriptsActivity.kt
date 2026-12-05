@@ -185,7 +185,7 @@ class ScriptsActivity : Activity() {
             })
             card.addView(TextView(this).apply {
                 text = "Site: ${s.pattern}  ·  Run: ${Scripts.triggerLabel(s.trigger)}"
-                setTextColor(Color.parseColor("#9A9AA0")); textSize = 13f
+                setTextColor(Color.parseColor("#9A9AA0")); textSize = 14f
             })
             val err = prefs.getString("scripterr_" + s.name, null)
             if (!err.isNullOrBlank()) {

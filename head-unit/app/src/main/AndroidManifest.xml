@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.konix.lightbrowser"
-    android:versionCode="55"
-    android:versionName="1.8.29">
+    android:versionCode="57"
+    android:versionName="1.8.31">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -61,7 +61,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name=".ScriptsActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
         <service android:name=".DownloadService"
             android:exported="false" />
         <provider android:name=".FilesProvider"
