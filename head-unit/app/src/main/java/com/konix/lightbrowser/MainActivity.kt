@@ -939,13 +939,16 @@ class MainActivity : Activity() {
     private fun recordHistory(url: String, title: String?) {
         if (prefs.getBoolean("private_mode", false)) return // v1.6.0: private mode records nothing
         if (url.startsWith("about:") || url == HOME) return
+        // v1.8.34: count FIRST — the dedupe return below used to skip
+        // counting entirely for the current page (e.g. the restored
+        // session page), which left the most-visited grid empty.
+        countVisit(url, title)
         val list = loadEntries("history")
         if (list.firstOrNull()?.second == url) return
         list.removeAll { it.second == url }
         list.add(0, (title?.takeIf { it.isNotBlank() } ?: url) to url)
         while (list.size > 100) list.removeAt(list.size - 1)
         saveEntries("history", list)
-        countVisit(url, title)
     }
 
     // ---------- most-visited sites (v1.8.32, for the URL editor grid) ----------
@@ -975,6 +978,8 @@ class MainActivity : Activity() {
      *  breaks ties toward the most recently visited. Capped at 60
      *  sites. Counts accumulate from v1.8.32 onward. */
     private fun countVisit(url: String, title: String?) {
+        if (prefs.getString("visits_last_url", null) == url) return
+        prefs.edit().putString("visits_last_url", url).apply()
         val host = try { android.net.Uri.parse(url).host?.lowercase() } catch (e: Exception) { null } ?: return
         val list = loadVisits()
         val old = list.firstOrNull { it.host == host }
@@ -986,8 +991,29 @@ class MainActivity : Activity() {
     }
 
     /** Top sites by visit count, most visited first. */
-    private fun mostVisited(): List<Visit> =
-        loadVisits().sortedByDescending { it.count }.take(12)
+    private fun mostVisited(): List<Visit> {
+        var list = loadVisits()
+        if (list.isEmpty()) {
+            // One-time seed (v1.8.34): counting only exists since
+            // v1.8.33, so on first use the grid is seeded from the
+            // history Achour already has — grouped by site, count =
+            // history entries per site, newest entry gives the
+            // title and URL. Real counting takes over from there.
+            val hist = loadEntries("history")
+            if (hist.isNotEmpty()) {
+                val byHost = LinkedHashMap<String, Visit>()
+                val counts = HashMap<String, Int>()
+                for ((t, u) in hist) {
+                    val h = try { android.net.Uri.parse(u).host?.lowercase() } catch (e: Exception) { null } ?: continue
+                    counts[h] = (counts[h] ?: 0) + 1
+                    if (!byHost.containsKey(h)) byHost[h] = Visit(h, 0, t, u)
+                }
+                list = byHost.values.map { it.copy(count = counts[it.host] ?: 1) }.toMutableList()
+                saveVisits(list)
+            }
+        }
+        return list.sortedByDescending { it.count }.take(12)
+    }
 
     private fun showBookmarks() {
         val list = loadEntries("bookmarks")
@@ -1020,7 +1046,7 @@ class MainActivity : Activity() {
                 .setTitle("History — total cache ${fmtSize(totalCacheBytes())}")
                 .setItems(labels.toTypedArray()) { _, which -> web.loadUrl(list[which].second) }
                 .setNeutralButton("Clear all") { _, _ ->
-                    prefs.edit().remove("history").remove("visits").apply()
+                    prefs.edit().remove("history").remove("visits").remove("visits_last_url").apply()
                     Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Close", null)
@@ -3009,7 +3035,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         applyAutoClearSites()
-        if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").apply()
+        if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").remove("visits_last_url").apply()
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
         DownloadManager.eventListener = null
