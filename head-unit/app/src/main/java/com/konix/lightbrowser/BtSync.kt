@@ -327,7 +327,7 @@ object BtSync {
                 act.runOnUiThread {
                     try {
                         statusRef.set(AlertDialog.Builder(act)
-                            .setTitle(when (kind) { "link" -> "Sending link"; "profile" -> "Sending profile"; else -> "Sending cookies" })
+                            .setTitle(when (kind) { "link" -> "Sending link"; "profile" -> "Sending profile"; "linkcookies" -> "Sending link + cookies"; else -> "Sending cookies" })
                             .setMessage("Connected to ${deviceName(device)}.\n\nCode: $code\n\n" +
                                 "Accept on the other device only if it shows the same code.")
                             .setNegativeButton("Cancel") { _, _ ->
@@ -344,7 +344,7 @@ object BtSync {
                     .put("name", localName(adapter))
                     .put("code", code)
                 if (kind == "cookies") hello.put("count", packet.optJSONObject("cookies")?.length() ?: 0)
-                if (kind == "link") hello.put("title", packet.optString("title"))
+                if (kind == "link" || kind == "linkcookies") hello.put("title", packet.optString("title"))
                 if (kind == "profile") hello.put("count", packet.optInt("sites"))
                 writeFrame(out, hello.toString().toByteArray(Charsets.UTF_8))
                 val resp = JSONObject(String(readFrame(inp), Charsets.UTF_8))
@@ -360,6 +360,8 @@ object BtSync {
                     toast(act, "Link sent to ${deviceName(device)}")
                 } else if (kind == "profile") {
                     toast(act, "Profile sent to ${deviceName(device)}")
+                } else if (kind == "linkcookies") {
+                    toast(act, "Link + cookies sent to ${deviceName(device)}")
                 } else {
                     val n = ack.optInt("ack", -1)
                     toast(act, if (n >= 0) "Cookies sent — applied for $n sites on ${deviceName(device)}"
@@ -383,6 +385,20 @@ object BtSync {
         val adapter = try { gate(act) } catch (e: Exception) { null } ?: return
         val packet = JSONObject().put("profile", json).put("sites", sites)
         pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "profile", packet) }
+    }
+
+    /** Link + this site's cookies in one transfer (v1.8.63, his
+     *  pick 3): the receiver applies the cookies live, then opens
+     *  the link — it arrives already logged in. Cookies are
+     *  collected live for the page's host only; a site with none
+     *  simply sends an empty set and behaves like a plain link. */
+    fun sendLinkWithCookies(act: Activity, prefs: SharedPreferences, url: String?, title: String?) {
+        if (url.isNullOrBlank()) { toast(act, "No page loaded"); return }
+        val adapter = try { gate(act) } catch (e: Exception) { null } ?: return
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null }
+        val sites = if (host != null) collectCookies(prefs, listOf(host)) else JSONObject()
+        val packet = JSONObject().put("link", url).put("title", title ?: "").put("cookies", sites)
+        pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "linkcookies", packet) }
     }
 
     fun sendLink(act: Activity, prefs: SharedPreferences, url: String?, title: String?) {
@@ -604,6 +620,10 @@ object BtSync {
                             .setMessage("$name wants to stream its live location to this device.\n\nCode: $code\n\n" +
                                 "Accept only if the same code shows on the sending device.\n\n" +
                                 "While it streams, this browser can use that location (Tools > Location source: Bluetooth).")
+                    } else if (kind == "linkcookies") {
+                        b.setTitle("Open link from $name?")
+                            .setMessage("${hello.optString("title")}\n\nThe sender included this site's cookies, so the page opens already logged in there.\n\nCode: $code\n\n" +
+                                "Accept only if the same code shows on the sending device.")
                     } else if (kind == "profile") {
                         b.setTitle("Receive profile?")
                             .setMessage("$name wants to send a full browser profile (settings, bookmarks, scripts, tabs and cookies for $count sites).\n\nCode: $code\n\n" +
@@ -656,6 +676,19 @@ object BtSync {
                     else {
                         prefs.edit().putString("bt_pending_link", url).apply()
                         toast(act, "Link received from $name — open the browser to view it")
+                    }
+                }
+            } else if (kind == "linkcookies") {
+                val lcUrl = packet.optString("link")
+                val lcSites = packet.optJSONObject("cookies") ?: JSONObject()
+                val lcApplied = applyReceived(prefs, lcSites)
+                writeFrame(out, JSONObject().put("ack", lcApplied).toString().toByteArray(Charsets.UTF_8))
+                if (lcUrl.isNotBlank()) {
+                    val cb = onLinkReceived
+                    if (cb != null) act.runOnUiThread { try { cb(lcUrl) } catch (e: Exception) { } }
+                    else {
+                        prefs.edit().putString("bt_pending_link", lcUrl).apply()
+                        toast(act, "Link + cookies received from $name — open the browser to view it")
                     }
                 }
             } else if (kind == "profile") {

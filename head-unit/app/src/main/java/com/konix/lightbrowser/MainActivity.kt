@@ -2303,13 +2303,13 @@ class MainActivity : Activity() {
         val icons: Array<android.graphics.Bitmap?>
         val center: android.graphics.Bitmap?
         if (level == 1) {
-            labels = arrayOf("Menu", "Bookmarks", "Downloads", "History", "Scripts")
+            labels = arrayOf("Menu", "Bookmarks", "Downloads", "History", "Share")
             icons = arrayOf(
                 Icons.get(this, Icons.Kind.MENU, 64).bitmap,
                 Icons.get(this, Icons.Kind.BOOKMARK, 64).bitmap,
                 Icons.get(this, Icons.Kind.DOWN, 64).bitmap,
                 Icons.get(this, Icons.Kind.HISTORY, 64).bitmap,
-                Icons.get(this, Icons.Kind.CODE, 64).bitmap)
+                Icons.get(this, Icons.Kind.SHARE, 64).bitmap)
             center = Icons.get(this, Icons.Kind.HOME, 64).bitmap
         } else {
             labels = Array(5) { quickLabel(it) }
@@ -2327,7 +2327,7 @@ class MainActivity : Activity() {
                     1 -> showBookmarks()
                     2 -> startActivity(Intent(this@MainActivity, DownloadsActivity::class.java))
                     3 -> showHistory()
-                    4 -> startActivity(Intent(this@MainActivity, ScriptsActivity::class.java))
+                    4 -> showShareMenu()
                 }
             }
             override fun onSliceLongPress(slice: Int) {
@@ -2340,6 +2340,87 @@ class MainActivity : Activity() {
         frame.addView(wheel, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         wheelView = wheel
+    }
+
+    /** The wheel's Share slice (v1.8.63, Achour's picks 1/2/3/6/7
+     *  from the share-menu list): every way the current page
+     *  leaves the app, in one menu. Scripts, which held this
+     *  wheel slice until now, stays in the main menu. */
+    private fun showShareMenu() {
+        val url = if (::web.isInitialized) web.url else null
+        if (url.isNullOrBlank()) { Toast.makeText(this, "No page loaded", Toast.LENGTH_SHORT).show(); return }
+        val host = try { android.net.Uri.parse(url).host } catch (e: Exception) { null } ?: ""
+        val items = arrayOf(
+            "Share via apps...",
+            "Send link via Bluetooth",
+            "Send link + cookies via Bluetooth",
+            "Copy link",
+            "Show QR code")
+        AlertDialog.Builder(this)
+            .setTitle("Share — $host")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"; putExtra(Intent.EXTRA_TEXT, url)
+                        }
+                        startActivity(Intent.createChooser(send, "Share page"))
+                    }
+                    1 -> BtSync.sendLink(this, prefs, url, web.title)
+                    2 -> BtSync.sendLinkWithCookies(this, prefs, url, web.title)
+                    3 -> {
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("link", url))
+                        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+                    }
+                    4 -> showQrCode(url)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    /** QR for the current link (v1.8.63, his pick 7): the code
+     *  image comes from api.qrserver.com, fetched on a plain
+     *  background thread — needs internet at that moment (the
+     *  caveat he accepted); a failure shows the URL as text. */
+    private fun showQrCode(url: String) {
+        val status = TextView(this).apply {
+            text = "Loading QR code..."; textSize = 14f; setTextColor(Color.WHITE)
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+        }
+        val iv = ImageView(this).apply {
+            setPadding(kxPad(24), kxPad(4), kxPad(24), kxPad(16))
+            minimumWidth = kxDp(280); minimumHeight = kxDp(280)
+            adjustViewBounds = true
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(status); addView(iv)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Scan to open")
+            .setView(col)
+            .setPositiveButton("Close", null)
+            .show()
+        Thread {
+            var bmp: android.graphics.Bitmap? = null
+            try {
+                val api = "https://api.qrserver.com/v1/create-qr-code/?size=320x320&data=" +
+                    java.net.URLEncoder.encode(url, "UTF-8")
+                val conn = java.net.URL(api).openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 6000; conn.readTimeout = 6000
+                conn.inputStream.use { bmp = android.graphics.BitmapFactory.decodeStream(it) }
+            } catch (e: Exception) { bmp = null }
+            runOnUiThread {
+                if (bmp != null) {
+                    iv.setImageBitmap(bmp)
+                    status.text = url
+                } else {
+                    status.text = "Could not load the QR code (needs internet).\n\n" + url
+                }
+            }
+        }.start()
     }
 
     private fun showMenu() {

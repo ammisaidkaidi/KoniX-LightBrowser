@@ -18,7 +18,7 @@ import android.graphics.drawable.BitmapDrawable
  * and scaled to ~84% of the canvas so they sit smaller and cleaner.
  */
 object Icons {
-    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE, COPY, PASTE, ERASE, CLOSE, TAB_ADD, FOLDER_ADD, LEVEL_UP }
+    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE, COPY, PASTE, ERASE, CLOSE, TAB_ADD, FOLDER_ADD, LEVEL_UP, SHARE }
 
     fun get(ctx: Context, kind: Kind, dp: Int = 24, raw: Boolean = false): BitmapDrawable {
         val density = ctx.resources.displayMetrics.density
@@ -156,6 +156,14 @@ object Icons {
                 c.drawCircle(0.50f * S, 0.50f * S, 0.31f * S, stroke)
                 line(0.50f, 0.50f, 0.50f, 0.31f)
                 line(0.50f, 0.50f, 0.65f, 0.58f)
+            }
+            Kind.SHARE -> {
+                // three nodes joined by two struts — the share glyph
+                line(0.35f, 0.46f, 0.65f, 0.28f)
+                line(0.35f, 0.54f, 0.65f, 0.72f)
+                c.drawCircle(0.28f * S, 0.50f * S, 0.095f * S, fill)
+                c.drawCircle(0.72f * S, 0.23f * S, 0.095f * S, fill)
+                c.drawCircle(0.72f * S, 0.77f * S, 0.095f * S, fill)
             }
             Kind.CODE -> {
                 // </> brackets with a slash
