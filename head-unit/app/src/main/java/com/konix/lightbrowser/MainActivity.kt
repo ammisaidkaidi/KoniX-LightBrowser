@@ -2527,6 +2527,12 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Gesture debug toast: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
+                "Gesture debugger: ${if (prefs.getBoolean("gesture_debugger", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("gesture_debugger", true)
+                    prefs.edit().putBoolean("gesture_debugger", on).apply()
+                    Toast.makeText(this, "Gesture debugger: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -3109,9 +3115,62 @@ class MainActivity : Activity() {
     private var edgeMaxDy = 0f
     private var edgeVerdict = ""
 
+    // Live gesture debugger (v1.8.38, Achour's ask): a floating
+    // readout that follows the swipe — dx, dy, elapsed ms and each
+    // condition as OK/NO in real time — then holds the verdict on
+    // screen for ~1.6 s. Never touches the touches themselves.
+    private var edgeDebugView: TextView? = null
+    private val edgeHideRun = Runnable { edgeDebugView?.visibility = View.GONE }
+
+    private fun edgeDebugShow() {
+        if (!prefs.getBoolean("gesture_debugger", true)) return
+        val frame = rootLayout ?: return
+        var tv = edgeDebugView
+        if (tv == null) {
+            tv = TextView(this).apply {
+                textSize = 14f; setTextColor(Color.WHITE)
+                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
+                background = GradientDrawable().apply {
+                    cornerRadius = kxDp(10).toFloat()
+                    setColor(0xD9111318.toInt())
+                }
+                layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT).apply {
+                    leftMargin = kxPad(16); topMargin = kxPad(16)
+                }
+                isClickable = false; isFocusable = false
+            }
+            frame.addView(tv)
+            edgeDebugView = tv
+        }
+        tv.removeCallbacks(edgeHideRun)
+        tv.visibility = View.VISIBLE
+    }
+
+    private fun edgeDebugUpdate(head: String, e: MotionEvent, w: Float) {
+        val tv = edgeDebugView ?: return
+        if (tv.visibility != View.VISIBLE) return
+        val dx = e.x - edgeX0; val dy = e.y - edgeY0
+        val elapsed = e.eventTime - edgeT0
+        tv.text = "$head\ndx ${dx.toInt()}  dy ${dy.toInt()}  ${elapsed}ms" +
+            "\ndist ${if (dx >= w * 0.30f) "OK" else "NO"} (need ${(w * 0.30f).toInt()})" +
+            "\ndir ${if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) "OK" else "NO"} (|dx|>|dy|)" +
+            "\ntime ${if (elapsed < 500) "OK" else "NO"} (<500ms)"
+    }
+
+    private fun edgeDebugFinal(verdict: String, e: MotionEvent, w: Float) {
+        if (!prefs.getBoolean("gesture_debugger", true)) return
+        edgeDebugShow()
+        edgeDebugUpdate("EDGE SWIPE: $verdict", e, w)
+        val tv = edgeDebugView ?: return
+        tv.removeCallbacks(edgeHideRun)
+        tv.postDelayed(edgeHideRun, 1600)
+    }
+
     /** Achour's smart left-edge swipe: starts in the leftmost 3% of
      *  the screen width, travels at least 30% of the width
-     *  left-to-right, stays predominantly horizontal (|dx| > 2|dy|),
+     *  left-to-right, stays predominantly horizontal (|dx| > |dy|;
+     *  the allowance was doubled in v1.8.38 at Achour's word — "Delta
+     *  Y is too small, augment it"),
      *  and completes in under 500 ms. Every threshold is a percentage
      *  of the CURRENT screen size, read per gesture, so rotation is
      *  handled by construction. A gesture that turns vertical
@@ -3128,7 +3187,7 @@ class MainActivity : Activity() {
                     edgeCandidate = e.x < w * 0.03f
                     edgeFired = false
                     edgeMaxDx = 0f; edgeMaxDy = 0f; edgeVerdict = ""
-                    if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime }
+                    if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime; edgeDebugShow(); edgeDebugUpdate("EDGE SWIPE", e, w) }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (edgeCandidate) {
@@ -3136,6 +3195,7 @@ class MainActivity : Activity() {
                         val dy = e.y - edgeY0
                         if (kotlin.math.abs(dx) > kotlin.math.abs(edgeMaxDx)) edgeMaxDx = dx
                         if (kotlin.math.abs(dy) > kotlin.math.abs(edgeMaxDy)) edgeMaxDy = dy
+                        edgeDebugUpdate("EDGE SWIPE", e, w)
                         val elapsed = e.eventTime - edgeT0
                         // v1.8.37 fix: NO early vertical disqualify.
                         // The old code killed the candidate on ANY
@@ -3148,9 +3208,10 @@ class MainActivity : Activity() {
                         // reach dx >= 30% of the width with
                         // |dx| > 2|dy|.
                         if (!edgeFired && dx >= w * 0.30f &&
-                            kotlin.math.abs(dx) > 2 * kotlin.math.abs(dy) && elapsed < 500) {
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy) && elapsed < 500) {
                             edgeFired = true
                             edgeVerdict = "OPENED"
+                            edgeDebugFinal("OPENED", e, w)
                             openLeftMenu()
                             try {
                                 val cancel = MotionEvent.obtain(e.downTime, e.eventTime,
@@ -3163,7 +3224,7 @@ class MainActivity : Activity() {
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (edgeCandidate && prefs.getBoolean("gesture_debug", true)) {
+                    if (edgeCandidate) {
                         val moved = kotlin.math.max(kotlin.math.abs(edgeMaxDx), kotlin.math.abs(edgeMaxDy))
                         if (moved > 80f) {
                             val elapsed = e.eventTime - edgeT0
@@ -3173,7 +3234,10 @@ class MainActivity : Activity() {
                                 edgeMaxDx < w * 0.30f -> "too short (dx=${edgeMaxDx.toInt()}px, need ${(w * 0.30f).toInt()}px)"
                                 else -> "too vertical (dx=${edgeMaxDx.toInt()} dy=${edgeMaxDy.toInt()})"
                             }
-                            Toast.makeText(this, "Edge swipe: $why", Toast.LENGTH_LONG).show()
+                            if (prefs.getBoolean("gesture_debug", true))
+                                Toast.makeText(this, "Edge swipe: $why", Toast.LENGTH_LONG).show()
+                            if (!edgeFired) edgeDebugFinal(why, e, w)
+                            else edgeDebugView?.let { it.removeCallbacks(edgeHideRun); it.postDelayed(edgeHideRun, 1600) }
                         }
                     }
                     edgeCandidate = false
