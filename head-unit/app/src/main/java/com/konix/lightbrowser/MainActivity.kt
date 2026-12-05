@@ -44,6 +44,439 @@ import java.io.File
  */
 class MainActivity : Activity() {
     private lateinit var web: WebView
+
+    private lateinit var sharedWeb: WebView
+    private lateinit var tabStack: FrameLayout
+
+    // The two clients are SHARED by every tab view (v1.8.41): their
+    // callbacks receive the view that fired them, and anything that
+    // belongs to the visible page is gated on `v == web` (the active
+    // tab's view) inside the bodies.
+    private val mainWebClient = object : WebViewClient() {
+        override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+            super.onPageStarted(v, url, favicon)
+            // Cache the UA on the UI thread for the image queue
+            // (v1.8.10) — the intercept thread must not touch
+            // WebView settings.
+            try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
+            if (url != null) {
+                if (v == web) updateBridgeFor(url)
+                // Shim early too (v1.7.3) so "start" scripts can use
+                // the kx.* promise API, not just raw window.KoniX.
+                if (bridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
+                if (locBridgeOn) { try { v?.evaluateJavascript(LocHub.SHIM_JS, null) } catch (e: Exception) { } }
+                v?.let { runEarlyScripts(it, url) }
+            }
+        }
+        override fun onPageFinished(v: WebView?, url: String?) {
+            super.onPageFinished(v, url)
+            if (url != null) {
+                if (v == web) updateBridgeFor(url)
+                if (v == web) updateUrlDisplay(url)
+                if (v == web && !prefs.getBoolean("private_mode", false)) {
+                    prefs.edit().putString("last_url", url).apply()
+                }
+                recordHistory(url, v?.title)
+                // Tabs (v1.8.41): keep the owning tab's url/title fresh.
+                tabForView(v)?.let { t -> t.url = url; val tt = v?.title; if (!tt.isNullOrBlank()) t.title = tt; if (t == activeTab) saveTabs() }
+                // v1.8.36 (Achour): save the site's icon in
+                // the cache at VISIT time, so the editor grid
+                // already has it — never in private mode.
+                if (!prefs.getBoolean("private_mode", false)) {
+                    try {
+                        val h = android.net.Uri.parse(url).host?.lowercase()
+                        if (h != null) FavIcons.warm(this@MainActivity, h)
+                    } catch (e: Exception) { }
+                }
+                if (bridgeRegistered) {
+                    try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { }
+                }
+                if (v != null) runUserScripts(v, url)
+                if (v == web) scheduleHide()
+            }
+        }
+        override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
+            val url = r?.url?.toString() ?: return false
+            // Per-site desktop/mobile memory (v1.6.0): apply the UA for
+            // the target host before the main-frame load commits.
+            if (r.isForMainFrame) {
+                val h = r.url?.host
+                if (h != null && v != null) {
+                    val want = if (effectiveDesktop(h)) DESKTOP_UA else origUA
+                    if (v.settings.userAgentString != want) v.settings.userAgentString = want
+                }
+            }
+            return handleExternalLink(url)
+        }
+        override fun shouldInterceptRequest(v: WebView?, r: WebResourceRequest?): WebResourceResponse? =
+            this@MainActivity.interceptFor(v, r)
+    }
+
+    private val mainChromeClient = object : WebChromeClient() {
+        override fun onProgressChanged(v: WebView?, p: Int) { this@MainActivity.progBar.progress = p; this@MainActivity.progBar.visibility = if (p >= 100) View.GONE else View.VISIBLE }
+        // Popup windows (v1.5.0)
+        override fun onCreateWindow(v: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+            if (resultMsg == null) return false
+            this@MainActivity.openPopup(resultMsg)
+            return true
+        }
+        // Geolocation (v1.5.0)
+        override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+            this@MainActivity.onGeoPrompt(origin, callback)
+        }
+        // In-page camera/microphone (v1.7.0 — sites using getUserMedia)
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            if (request == null) return
+            this@MainActivity.onMediaPermRequest(request)
+        }
+        // Script error capture (v1.7.2): wrapped scripts report
+        // failures as KONIXERR::<tag>::<message> console errors.
+        override fun onConsoleMessage(cm: ConsoleMessage?): Boolean =
+            this@MainActivity.onScriptConsole(cm)
+        // File upload (v1.5.0)
+        override fun onShowFileChooser(wv: WebView?, cb: ValueCallback<Array<android.net.Uri>>?, params: FileChooserParams?): Boolean {
+            this@MainActivity.openFileChooser(cb, params)
+            return true
+        }
+        override fun onShowCustomView(view: View?, cb: CustomViewCallback?) { // HTML5 fullscreen video
+            if (view == null || customView != null) { cb?.onCustomViewHidden(); return }
+            customView = view; customCallback = cb
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val frame = FrameLayout(this@MainActivity); frame.addView(view)
+            setContentView(frame)
+        }
+        override fun onHideCustomView() {
+            if (customView == null) return
+            setContentView(rootLayout)
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            customCallback?.onCustomViewHidden()
+            customView = null; customCallback = null
+            this@MainActivity.showBars()
+        }
+    }
+
+    /** Wires one WebView with the browser's settings, listeners and
+     *  the shared clients (v1.8.41, tabs): used for the shared view
+     *  and for every keep-alive tab's own view, so all views behave
+     *  identically. */
+    private fun wireWebView(wv: WebView) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            wv.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES)
+        }
+        wv.apply {
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = prefs.getBoolean("click_play", false) // v1.6.0: click-to-play toggle (default: autoplay, as before)
+                loadWithOverviewMode = true
+                useWideViewPort = true
+                builtInZoomControls = true
+                displayZoomControls = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+                setSupportZoom(true)
+                setSupportMultipleWindows(true)              // v1.5.0: popup windows
+                javaScriptCanOpenWindowsAutomatically = true // v1.5.0
+                setGeolocationEnabled(true)                  // v1.5.0: site location
+                if (prefs.getBoolean("desktop_ua", false)) userAgentString = DESKTOP_UA
+                if (prefs.getBoolean("lite_mode", false)) { blockNetworkImage = true; loadsImagesAutomatically = false }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val dark = if (prefs.getBoolean("autonight", false)) isNightNow() else prefs.getBoolean("dark_mode", false)
+                    @Suppress("DEPRECATION") forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+                }
+            }
+            if (origUA.isEmpty()) origUA = settings.userAgentString ?: ""
+            webViewClient = mainWebClient
+            webChromeClient = mainChromeClient
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cookie = CookieManager.getInstance().getCookie(url)
+                DownloadManager.enqueue(this@MainActivity, url, name, cookie, userAgent)
+                DownloadService.ensure(this@MainActivity)
+                Toast.makeText(this@MainActivity, "Downloading $name — multi-connection", Toast.LENGTH_LONG).show()
+            }
+            setFindListener { _, numberOfMatches, isDoneCounting ->
+                if (isDoneCounting && numberOfMatches > 0)
+                    Toast.makeText(this@MainActivity, "$numberOfMatches matches", Toast.LENGTH_SHORT).show()
+            }
+        }
+        wv.setOnLongClickListener {
+            val hr = wv.hitTestResult
+            val extra = hr.extra
+            when (hr.type) {
+                WebView.HitTestResult.IMAGE_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ->
+                    if (extra != null) { showImageMenu(extra); true } else false
+                WebView.HitTestResult.SRC_ANCHOR_TYPE ->
+                    if (extra != null) { showLinkMenu(extra); true } else false
+                else -> false
+            }
+        }
+    }
+
+    // ---------- Tabs (v1.8.41, Achour's spec) ----------
+    // Default mode B: ONE live WebView (sharedWeb) serves every tab;
+    // a tab is saved state (url/title + a saveState bundle), so extra
+    // tabs cost kilobytes, not renderers. Settings can switch to
+    // mode C: every tab gets its own live WebView, suspended
+    // LRU-first under memory pressure. Selective C: up to 3 tabs
+    // marked keep-alive get their own live WebView even in mode B.
+    // The `web` field always points at the ACTIVE tab's view, so
+    // every existing feature keeps working unchanged.
+
+    private class KxTab(val id: Long, var url: String, var title: String,
+                        var keepAlive: Boolean = false) {
+        var bundle: android.os.Bundle? = null
+        var view: WebView? = null
+        var lastUsed: Long = 0L
+    }
+
+    private val tabs = ArrayList<KxTab>()
+    private var activeTab: KxTab? = null
+    private var sharedTab: KxTab? = null
+    private var nextTabId = 1L
+
+    private fun modeC(): Boolean = prefs.getBoolean("tabs_mode_c", false)
+
+    private fun saveTabs() {
+        val sb = StringBuilder()
+        for (t in tabs) {
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.append(t.id).append('\t')
+                .append(t.url.replace('\t', ' ').replace('\n', ' ')).append('\t')
+                .append(t.title.replace('\t', ' ').replace('\n', ' ')).append('\t')
+                .append(if (t.keepAlive) '1' else '0')
+        }
+        prefs.edit().putString("tabs_data", sb.toString())
+            .putLong("tabs_active_id", activeTab?.id ?: -1L).apply()
+    }
+
+    private fun loadTabsData() {
+        tabs.clear()
+        val raw = prefs.getString("tabs_data", null) ?: return
+        for (line in raw.split('\n')) {
+            val parts = line.split('\t')
+            if (parts.size < 4) continue
+            val id = parts[0].toLongOrNull() ?: continue
+            tabs.add(KxTab(id, parts[1], parts[2], parts[3] == "1"))
+            if (id >= nextTabId) nextTabId = id + 1
+        }
+    }
+
+    private fun tabForView(v: WebView?): KxTab? {
+        if (v == null) return null
+        if (::sharedWeb.isInitialized && v === sharedWeb) return sharedTab
+        return tabs.firstOrNull { it.view === v }
+    }
+
+    /** Startup: rebuild the tab list and load the active tab. A
+     *  fresh external link (firstUrl) always opens as a new tab.
+     *  With restored=true the shared view already holds the page
+     *  (activity state restore) and nothing is reloaded. */
+    private fun initTabs(firstUrl: String?, restored: Boolean = false) {
+        loadTabsData()
+        if (firstUrl != null) {
+            val t = KxTab(nextTabId++, firstUrl, "")
+            tabs.add(t)
+            activeTab = t
+        }
+        if (tabs.isEmpty()) {
+            val u = prefs.getString("last_url", null) ?: startPage()
+            val t = KxTab(nextTabId++, u, "")
+            tabs.add(t)
+            activeTab = t
+        }
+        if (activeTab == null) {
+            val savedId = prefs.getLong("tabs_active_id", -1L)
+            activeTab = tabs.firstOrNull { it.id == savedId } ?: tabs.last()
+        }
+        val act = activeTab!!
+        act.lastUsed = System.currentTimeMillis()
+        if (restored) {
+            web = sharedWeb
+            sharedTab = act
+        } else {
+            activateView(act, freshLoad = true)
+        }
+        saveTabs()
+    }
+
+    /** Points `web` at [tab]'s view and shows only it. With
+     *  freshLoad, a mode-B tab's page is restored into the shared
+     *  view from its bundle (or loaded from its URL). */
+    private fun activateView(tab: KxTab, freshLoad: Boolean) {
+        val target: WebView = when {
+            tab.view != null -> tab.view!!
+            tab.keepAlive || modeC() -> ensureLiveView(tab)
+            else -> sharedWeb
+        }
+        web = target
+        for (i in 0 until tabStack.childCount) {
+            val child = tabStack.getChildAt(i)
+            child.visibility = if (child === target) View.VISIBLE else View.GONE
+        }
+        if (freshLoad && tab.view == null && target === sharedWeb) {
+            sharedTab = tab
+            val b = tab.bundle
+            if (b != null) {
+                try { sharedWeb.restoreState(b) } catch (e: Exception) { sharedWeb.loadUrl(tab.url) }
+            } else sharedWeb.loadUrl(tab.url)
+        }
+        try { updateUrlDisplay(target.url ?: tab.url) } catch (e: Exception) { }
+        try { updateBridgeFor(target.url ?: tab.url) } catch (e: Exception) { }
+    }
+
+    private fun switchTab(target: KxTab) {
+        val cur = activeTab
+        if (cur == target) return
+        if (cur != null && cur.view == null && ::sharedWeb.isInitialized) {
+            // Leaving a mode-B tab: snapshot it into its bundle.
+            try {
+                val b = android.os.Bundle()
+                sharedWeb.saveState(b)
+                cur.bundle = b
+            } catch (e: Exception) { /* keep the URL-only state */ }
+            cur.url = sharedWeb.url ?: cur.url
+            cur.title = sharedWeb.title ?: cur.title
+        }
+        activeTab = target
+        target.lastUsed = System.currentTimeMillis()
+        activateView(target, freshLoad = true)
+        applyLocBridge()
+        saveTabs()
+    }
+
+    private fun ensureLiveView(tab: KxTab): WebView {
+        tab.view?.let { return it }
+        val wv = try { WebView(this) } catch (e: Exception) { return sharedWeb }
+        wireWebView(wv)
+        wv.layoutParams = FrameLayout.LayoutParams(-1, -1)
+        tabStack.addView(wv)
+        tab.view = wv
+        val b = tab.bundle
+        if (b != null) {
+            try { wv.restoreState(b) } catch (e: Exception) { wv.loadUrl(tab.url) }
+        } else wv.loadUrl(tab.url)
+        return wv
+    }
+
+    /** Suspends a tab's live view back into a saved-state bundle. */
+    private fun suspendTab(tab: KxTab) {
+        val v = tab.view ?: return
+        try {
+            val b = android.os.Bundle()
+            v.saveState(b)
+            tab.bundle = b
+        } catch (e: Exception) { }
+        tab.url = v.url ?: tab.url
+        tab.title = v.title ?: tab.title
+        tabStack.removeView(v)
+        try { v.destroy() } catch (e: Exception) { }
+        tab.view = null
+    }
+
+    private fun newTab() {
+        if (tabs.size >= 12) {
+            Toast.makeText(this, "12 tabs maximum", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val t = KxTab(nextTabId++, startPage(), "")
+        tabs.add(t)
+        switchTab(t)
+        saveTabs()
+    }
+
+    private fun closeTab(tab: KxTab) {
+        val wasActive = tab == activeTab
+        if (tab.view != null) suspendTab(tab)
+        if (tab == sharedTab) sharedTab = null
+        tabs.remove(tab)
+        if (tabs.isEmpty()) {
+            val t = KxTab(nextTabId++, startPage(), "")
+            tabs.add(t)
+            activeTab = null
+            switchTab(t)
+        } else if (wasActive) {
+            activeTab = null
+            switchTab(tabs.maxByOrNull { it.lastUsed } ?: tabs.last())
+        }
+        saveTabs()
+    }
+
+    private fun toggleKeepAlive(tab: KxTab) {
+        if (tab.keepAlive) {
+            tab.keepAlive = false
+            if (tab.view != null) {
+                val wasActive = tab == activeTab
+                suspendTab(tab)
+                if (wasActive) {
+                    activateView(tab, freshLoad = true)
+                    applyLocBridge()
+                }
+            }
+        } else {
+            if (!modeC() && tabs.count { it.keepAlive } >= 3) {
+                Toast.makeText(this, "3 keep-alive tabs maximum — free one first", Toast.LENGTH_LONG).show()
+                return
+            }
+            if (tab == sharedTab && tab != activeTab) {
+                // Its page still lives in the shared view: snapshot it
+                // before the tab gets a view of its own.
+                try {
+                    val b = android.os.Bundle()
+                    sharedWeb.saveState(b)
+                    tab.bundle = b
+                } catch (e: Exception) { }
+            }
+            tab.keepAlive = true
+            if (tab == activeTab && tab.view == null) {
+                // Give the active tab its own view, carrying the page.
+                try {
+                    val b = android.os.Bundle()
+                    sharedWeb.saveState(b)
+                    tab.bundle = b
+                } catch (e: Exception) { }
+                if (sharedTab == tab) sharedTab = null
+                val wv = ensureLiveView(tab)
+                web = wv
+                for (i in 0 until tabStack.childCount) {
+                    val child = tabStack.getChildAt(i)
+                    child.visibility = if (child === wv) View.VISIBLE else View.GONE
+                }
+                applyLocBridge()
+            }
+        }
+        saveTabs()
+    }
+
+    /** Mode C on/off (Tools): turning C off suspends every live view
+     *  that isn't keep-alive marked. Turning it on is lazy — views
+     *  are created as tabs are visited. */
+    private fun applyTabsMode() {
+        if (!modeC()) {
+            for (t in ArrayList(tabs)) {
+                if (t.view != null && !t.keepAlive) {
+                    val wasActive = t == activeTab
+                    suspendTab(t)
+                    if (wasActive) activateView(t, freshLoad = true)
+                }
+            }
+            applyLocBridge()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Mode C's safety valve (architecture C): when RAM runs low,
+        // suspend live tabs LRU-first — never the active one. In mode
+        // B the keep-alive tabs are Achour's explicit choice and are
+        // left alone.
+        if (modeC() && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val victims = tabs.filter { it.view != null && it != activeTab }
+                .sortedBy { it.lastUsed }
+            for (t in victims) suspendTab(t)
+            if (victims.isNotEmpty()) saveTabs()
+        }
+    }
     private lateinit var urlBar: TextView
     private lateinit var progBar: ProgressBar
     private lateinit var prefs: SharedPreferences
@@ -250,165 +683,11 @@ class MainActivity : Activity() {
             })
             return
         }
-        // Autofill (v1.8.16): let the Android Autofill Framework (e.g.
-        // Google Password Manager) see this WebView's forms, so text
-        // boxes, usernames and passwords can be filled and saved by the
-        // system service. The WebView has no password store of its own;
-        // the filling itself is entirely the service's job.
-        if (Build.VERSION.SDK_INT >= 26) {
-            web.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES)
-        }
-        web.apply {
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                mediaPlaybackRequiresUserGesture = prefs.getBoolean("click_play", false) // v1.6.0: click-to-play toggle (default: autoplay, as before)
-                loadWithOverviewMode = true
-                useWideViewPort = true
-                builtInZoomControls = true
-                displayZoomControls = false
-                cacheMode = WebSettings.LOAD_DEFAULT
-                setSupportZoom(true)
-                setSupportMultipleWindows(true)              // v1.5.0: popup windows
-                javaScriptCanOpenWindowsAutomatically = true // v1.5.0
-                setGeolocationEnabled(true)                  // v1.5.0: site location
-                if (prefs.getBoolean("desktop_ua", false)) userAgentString = DESKTOP_UA
-                if (prefs.getBoolean("lite_mode", false)) { blockNetworkImage = true; loadsImagesAutomatically = false }
-                if (Build.VERSION.SDK_INT >= 29) {
-                    val dark = if (prefs.getBoolean("autonight", false)) isNightNow() else prefs.getBoolean("dark_mode", false)
-                    @Suppress("DEPRECATION") forceDark = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
-                }
-            }
-            origUA = settings.userAgentString ?: ""
-            webViewClient = object : WebViewClient() {
-                override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                    super.onPageStarted(v, url, favicon)
-                    // Cache the UA on the UI thread for the image queue
-                    // (v1.8.10) — the intercept thread must not touch
-                    // WebView settings.
-                    try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
-                    if (url != null) {
-                        updateBridgeFor(url)
-                        // Shim early too (v1.7.3) so "start" scripts can use
-                        // the kx.* promise API, not just raw window.KoniX.
-                        if (bridgeRegistered) { try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { } }
-                        if (locBridgeOn) { try { v?.evaluateJavascript(LocHub.SHIM_JS, null) } catch (e: Exception) { } }
-                        runEarlyScripts(web, url)
-                    }
-                }
-                override fun onPageFinished(v: WebView?, url: String?) {
-                    super.onPageFinished(v, url)
-                    if (url != null) {
-                        updateBridgeFor(url)
-                        updateUrlDisplay(url)
-                        if (!prefs.getBoolean("private_mode", false)) {
-                            prefs.edit().putString("last_url", url).apply()
-                        }
-                        recordHistory(url, v?.title)
-                        // v1.8.36 (Achour): save the site's icon in
-                        // the cache at VISIT time, so the editor grid
-                        // already has it — never in private mode.
-                        if (!prefs.getBoolean("private_mode", false)) {
-                            try {
-                                val h = android.net.Uri.parse(url).host?.lowercase()
-                                if (h != null) FavIcons.warm(this@MainActivity, h)
-                            } catch (e: Exception) { }
-                        }
-                        if (bridgeRegistered) {
-                            try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { }
-                        }
-                        runUserScripts(web, url)
-                        scheduleHide()
-                    }
-                }
-                override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
-                    val url = r?.url?.toString() ?: return false
-                    // Per-site desktop/mobile memory (v1.6.0): apply the UA for
-                    // the target host before the main-frame load commits.
-                    if (r.isForMainFrame) {
-                        val h = r.url?.host
-                        if (h != null && v != null) {
-                            val want = if (effectiveDesktop(h)) DESKTOP_UA else origUA
-                            if (v.settings.userAgentString != want) v.settings.userAgentString = want
-                        }
-                    }
-                    return handleExternalLink(url)
-                }
-                override fun shouldInterceptRequest(v: WebView?, r: WebResourceRequest?): WebResourceResponse? =
-                    this@MainActivity.interceptFor(v, r)
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(v: WebView?, p: Int) { this@MainActivity.progBar.progress = p; this@MainActivity.progBar.visibility = if (p >= 100) View.GONE else View.VISIBLE }
-                // Popup windows (v1.5.0)
-                override fun onCreateWindow(v: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
-                    if (resultMsg == null) return false
-                    this@MainActivity.openPopup(resultMsg)
-                    return true
-                }
-                // Geolocation (v1.5.0)
-                override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
-                    this@MainActivity.onGeoPrompt(origin, callback)
-                }
-                // In-page camera/microphone (v1.7.0 — sites using getUserMedia)
-                override fun onPermissionRequest(request: PermissionRequest?) {
-                    if (request == null) return
-                    this@MainActivity.onMediaPermRequest(request)
-                }
-                // Script error capture (v1.7.2): wrapped scripts report
-                // failures as KONIXERR::<tag>::<message> console errors.
-                override fun onConsoleMessage(cm: ConsoleMessage?): Boolean =
-                    this@MainActivity.onScriptConsole(cm)
-                // File upload (v1.5.0)
-                override fun onShowFileChooser(wv: WebView?, cb: ValueCallback<Array<android.net.Uri>>?, params: FileChooserParams?): Boolean {
-                    this@MainActivity.openFileChooser(cb, params)
-                    return true
-                }
-                override fun onShowCustomView(view: View?, cb: CustomViewCallback?) { // HTML5 fullscreen video
-                    if (view == null || customView != null) { cb?.onCustomViewHidden(); return }
-                    customView = view; customCallback = cb
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    val frame = FrameLayout(this@MainActivity); frame.addView(view)
-                    setContentView(frame)
-                }
-                override fun onHideCustomView() {
-                    if (customView == null) return
-                    setContentView(rootLayout)
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    customCallback?.onCustomViewHidden()
-                    customView = null; customCallback = null
-                    this@MainActivity.showBars()
-                }
-            }
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                val cookie = CookieManager.getInstance().getCookie(url)
-                DownloadManager.enqueue(this@MainActivity, url, name, cookie, userAgent)
-                DownloadService.ensure(this@MainActivity)
-                Toast.makeText(this@MainActivity, "Downloading $name — multi-connection", Toast.LENGTH_LONG).show()
-            }
-            setFindListener { _, numberOfMatches, isDoneCounting ->
-                if (isDoneCounting && numberOfMatches > 0)
-                    Toast.makeText(this@MainActivity, "$numberOfMatches matches", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        // (v1.8.15: the page-touch listener that summoned the bars and
-        // restarted their hide timer is REMOVED at Achour's request —
-        // the half-circle handle is the only show/hide controller.)
-        // Long-press menus (v1.6.0): links and images
-        web.setOnLongClickListener {
-            val hr = web.hitTestResult
-            val extra = hr.extra
-            when (hr.type) {
-                WebView.HitTestResult.IMAGE_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ->
-                    if (extra != null) { showImageMenu(extra); true } else false
-                WebView.HitTestResult.SRC_ANCHOR_TYPE ->
-                    if (extra != null) { showLinkMenu(extra); true } else false
-                else -> false
-            }
-        }
+        tabStack = FrameLayout(this)
+        sharedWeb = web
+        wireWebView(web)
+        web.layoutParams = FrameLayout.LayoutParams(-1, -1)
+        tabStack.addView(web)
 
         contentRoot = root; barView = bar
         // Renderer importance (v1.8.12): keep the page process bound so
@@ -467,10 +746,9 @@ class MainActivity : Activity() {
 
         // --- First load: restored state > incoming link > last session page > home ---
         when {
-            savedInstanceState != null -> web.restoreState(savedInstanceState)
-            intent?.data != null -> web.loadUrl(intent.data.toString())
-            prefs.getString("last_url", null) != null -> web.loadUrl(prefs.getString("last_url", null)!!)
-            else -> web.loadUrl(startPage())
+            savedInstanceState != null -> { web.restoreState(savedInstanceState); initTabs(null, restored = true) }
+            intent?.data != null -> initTabs(intent.data.toString())
+            else -> initTabs(null)
         }
 
         // Cache cap: keep the app cache under ~60MB on small-storage units
@@ -843,12 +1121,12 @@ class MainActivity : Activity() {
         // FLOAT over the page (show/hide costs no reflow); OFF = the
         // bars are DOCKED in the layout and stay put.
         val floating = prefs.getBoolean("autohide", true)
-        listOf(barView, progBar, web).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        listOf(barView, progBar, tabStack).forEach { (it.parent as? android.view.ViewGroup)?.removeView(it) }
         contentRoot.removeAllViews()
         if (::rootLayout.isInitialized) overlayCol?.let { rootLayout.removeView(it) }
         barView.layoutParams = LinearLayout.LayoutParams(-1, -2)
         progBar.layoutParams = LinearLayout.LayoutParams(-1, kxDp(4))
-        web.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        tabStack.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         // Backing: floating bars carry the solid black themselves;
         // docked bars sit on the root's own black, so theirs is off.
         val back = if (floating) Color.parseColor("#0B0B0D") else Color.TRANSPARENT
@@ -856,20 +1134,20 @@ class MainActivity : Activity() {
         if (land) {
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
-                contentRoot.addView(web)
+                contentRoot.addView(tabStack)
                 barView.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
                 rootLayout.addView(barView)
             } else {
                 // Docked landscape (also the first-pass parking layout
                 // during onCreate, before the frame exists).
                 contentRoot.addView(progBar)
-                contentRoot.addView(web)
+                contentRoot.addView(tabStack)
                 contentRoot.addView(barView)
             }
         } else {
             if (floating && ::rootLayout.isInitialized) {
                 contentRoot.addView(progBar)
-                contentRoot.addView(web)
+                contentRoot.addView(tabStack)
                 val col = overlayCol ?: LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                 }.also { overlayCol = it }
@@ -880,7 +1158,7 @@ class MainActivity : Activity() {
             } else {
                 contentRoot.addView(barView)
                 contentRoot.addView(progBar)
-                contentRoot.addView(web)
+                contentRoot.addView(tabStack)
             }
         }
         // The half-circle handle rules both orientations now; it must
@@ -2521,22 +2799,11 @@ class MainActivity : Activity() {
                     applyDebugBorders()
                     showTools()
                 },
-                "Gesture debug toast: ${if (prefs.getBoolean("gesture_debug", true)) "ON" else "OFF"}" to {
-                    val on = !prefs.getBoolean("gesture_debug", true)
-                    prefs.edit().putBoolean("gesture_debug", on).apply()
-                    Toast.makeText(this, "Gesture debug toast: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
-                    showTools()
-                },
-                "Gesture debugger: ${if (prefs.getBoolean("gesture_debugger", true)) "ON" else "OFF"}" to {
-                    val on = !prefs.getBoolean("gesture_debugger", true)
-                    prefs.edit().putBoolean("gesture_debugger", on).apply()
-                    Toast.makeText(this, "Gesture debugger: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
-                    showTools()
-                },
-                "Touch visualizer: ${if (prefs.getBoolean("touch_viz", true)) "ON" else "OFF"}" to {
-                    val on = !prefs.getBoolean("touch_viz", true)
-                    prefs.edit().putBoolean("touch_viz", on).apply()
-                    Toast.makeText(this, "Touch visualizer: ${if (on) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                "Tabs mode: ${if (prefs.getBoolean("tabs_mode_c", false)) "C (live)" else "B (light)"}" to {
+                    val on = !prefs.getBoolean("tabs_mode_c", false)
+                    prefs.edit().putBoolean("tabs_mode_c", on).apply()
+                    applyTabsMode()
+                    Toast.makeText(this, "Tabs mode: ${if (on) "C — tabs stay live" else "B — tabs suspended (light)"}", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
@@ -3085,6 +3352,45 @@ class MainActivity : Activity() {
             setPadding(kxPad(20), kxPad(4), kxPad(20), kxPad(12))
         })
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Tabs (v1.8.41): the tab switcher lives in the left menu.
+        col.addView(TextView(this).apply {
+            text = "Tabs — mode ${if (modeC()) "C (live)" else "B (light)"}"
+            textSize = 15f; setTextColor(Color.parseColor("#C9A35F"))
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(kxPad(20), kxPad(6), kxPad(20), kxPad(8))
+        })
+        col.addView(TextView(this).apply {
+            text = "+ New tab"; textSize = 17f
+            setTextColor(Color.parseColor("#EDEDF2"))
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
+            setOnClickListener { closeLeftMenu(); newTab() }
+        })
+        for (t in ArrayList(tabs)) {
+            val host = try { android.net.Uri.parse(t.url).host ?: "" } catch (e: Exception) { "" }
+            val label = t.title.takeIf { it.isNotBlank() } ?: domainLabel(host)
+            col.addView(TextView(this).apply {
+                text = label + (if (t.keepAlive) "  (live)" else "") + (if (t == activeTab) "  — current" else "")
+                textSize = 17f
+                setTextColor(if (t == activeTab) Color.parseColor("#C9A35F") else Color.parseColor("#EDEDF2"))
+                setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
+                setOnClickListener { closeLeftMenu(); switchTab(t) }
+                setOnLongClickListener {
+                    val opts = arrayOf("Close tab",
+                        if (t.keepAlive) "Keep alive: ON (tap to turn off)" else "Keep alive: OFF (tap to turn on)")
+                    AlertDialog.Builder(this@MainActivity).setTitle(label).setItems(opts) { _, which ->
+                        closeLeftMenu()
+                        if (which == 0) closeTab(t) else toggleKeepAlive(t)
+                    }.show()
+                    true
+                }
+            })
+        }
+        col.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#3A3A3E"))
+            layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply {
+                topMargin = kxPad(8); bottomMargin = kxPad(8)
+            }
+        })
         menuGroups().forEachIndexed { gi, group ->
             if (gi > 0) col.addView(View(this).apply {
                 setBackgroundColor(Color.parseColor("#3A3A3E"))
@@ -3117,115 +3423,6 @@ class MainActivity : Activity() {
     private var edgeT0 = 0L
     private var edgeCandidate = false
     private var edgeFired = false
-    private var edgeMaxDx = 0f
-    private var edgeMaxDy = 0f
-    private var edgeMaxX = 0f
-    private var edgeVerdict = ""
-
-    // Live gesture debugger (v1.8.38, Achour's ask): a floating
-    // readout that follows the swipe — dx, dy, elapsed ms and each
-    // condition as OK/NO in real time — then holds the verdict on
-    // screen for ~1.6 s. Never touches the touches themselves.
-    private var edgeDebugView: TextView? = null
-    private val edgeHideRun = Runnable { edgeDebugView?.visibility = View.GONE }
-
-    private fun edgeDebugShow() {
-        if (!prefs.getBoolean("gesture_debugger", true)) return
-        val frame = rootLayout ?: return
-        var tv = edgeDebugView
-        if (tv == null) {
-            tv = TextView(this).apply {
-                textSize = 14f; setTextColor(Color.WHITE)
-                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
-                background = GradientDrawable().apply {
-                    cornerRadius = kxDp(10).toFloat()
-                    setColor(0xD9111318.toInt())
-                }
-                layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.LEFT).apply {
-                    leftMargin = kxPad(16); topMargin = kxPad(16)
-                }
-                isClickable = false; isFocusable = false
-            }
-            frame.addView(tv)
-            edgeDebugView = tv
-        }
-        tv.removeCallbacks(edgeHideRun)
-        tv.visibility = View.VISIBLE
-    }
-
-    private fun edgeDebugUpdate(head: String, e: MotionEvent, w: Float) {
-        val tv = edgeDebugView ?: return
-        if (tv.visibility != View.VISIBLE) return
-        val dx = e.x - edgeX0; val dy = e.y - edgeY0
-        val elapsed = e.eventTime - edgeT0
-        tv.text = "$head\ndx ${dx.toInt()}  dy ${dy.toInt()}  ${elapsed}ms" +
-            "\nreach ${if (e.x >= w * 0.40f) "OK" else "NO"} (x >= ${(w * 0.40f).toInt()})" +
-            "\ndir ${if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) "OK" else "NO"} (|dx|>|dy|)" +
-            "\ntime ${if (elapsed < 500) "OK" else "NO"} (<500ms)"
-    }
-
-    // Touch visualizer (v1.8.39, Achour's measurement build): EVERY
-    // touch-down draws a dot at the exact reported contact point and
-    // a readout with the coordinates plus the verdict against the
-    // gesture's 3% strip — so we learn where this unit's digitiser
-    // actually reports an edge touch, instead of guessing.
-    private var vizView: TextView? = null
-    private val vizDots = ArrayList<View>()
-    private val vizHideRun = Runnable { vizView?.visibility = View.GONE }
-
-    private fun showTouchViz(e: MotionEvent) {
-        if (!prefs.getBoolean("touch_viz", true)) return
-        val frame = rootLayout ?: return
-        val w = resources.displayMetrics.widthPixels.toFloat()
-        val strip = w * 0.30f
-        val d = kxDp(36)
-        val dot = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xFFFF5722.toInt())
-                setStroke(3, Color.WHITE)
-            }
-            layoutParams = FrameLayout.LayoutParams(d, d).apply {
-                leftMargin = (e.x - d / 2).toInt(); topMargin = (e.y - d / 2).toInt()
-            }
-            isClickable = false; isFocusable = false
-        }
-        frame.addView(dot)
-        vizDots.add(dot)
-        while (vizDots.size > 12) { val old = vizDots.removeAt(0); frame.removeView(old) }
-        dot.postDelayed({ frame.removeView(dot); vizDots.remove(dot) }, 900)
-        var tv = vizView
-        if (tv == null) {
-            tv = TextView(this).apply {
-                textSize = 14f; setTextColor(Color.WHITE)
-                setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
-                background = GradientDrawable().apply {
-                    cornerRadius = kxDp(10).toFloat()
-                    setColor(0xD9111318.toInt())
-                }
-                layoutParams = FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.RIGHT).apply {
-                    rightMargin = kxPad(16); topMargin = kxPad(16)
-                }
-                isClickable = false; isFocusable = false
-            }
-            frame.addView(tv)
-            vizView = tv
-        }
-        tv.removeCallbacks(vizHideRun)
-        tv.visibility = View.VISIBLE
-        tv.text = "DOWN x=${e.x.toInt()} y=${e.y.toInt()}" +
-            "\nstart zone: x < ${strip.toInt()} -> ${if (e.x < strip) "INSIDE" else "OUTSIDE by ${(e.x - strip).toInt()}px"}"
-        tv.postDelayed(vizHideRun, 2000)
-    }
-
-    private fun edgeDebugFinal(verdict: String, e: MotionEvent, w: Float) {
-        if (!prefs.getBoolean("gesture_debugger", true)) return
-        edgeDebugShow()
-        edgeDebugUpdate("EDGE SWIPE: $verdict", e, w)
-        val tv = edgeDebugView ?: return
-        tv.removeCallbacks(edgeHideRun)
-        tv.postDelayed(edgeHideRun, 1600)
-    }
 
     /** Achour's smart left-edge swipe (zones as percentages of the
      *  CURRENT screen width, read per gesture — portable to any
@@ -3244,24 +3441,18 @@ class MainActivity : Activity() {
      *  the same touch. Disabled while the URL editor or the wheel is
      *  open (their touches are not the page's). */
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) showTouchViz(e)
         if (popupField == null && wheelView == null && leftMenuView == null) {
             val w = resources.displayMetrics.widthPixels.toFloat()
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     edgeCandidate = e.x < w * 0.30f
                     edgeFired = false
-                    edgeMaxDx = 0f; edgeMaxDy = 0f; edgeMaxX = e.x; edgeVerdict = ""
-                    if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime; edgeDebugShow(); edgeDebugUpdate("EDGE SWIPE", e, w) }
+                    if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (edgeCandidate) {
                         val dx = e.x - edgeX0
                         val dy = e.y - edgeY0
-                        if (kotlin.math.abs(dx) > kotlin.math.abs(edgeMaxDx)) edgeMaxDx = dx
-                        if (kotlin.math.abs(dy) > kotlin.math.abs(edgeMaxDy)) edgeMaxDy = dy
-                        if (e.x > edgeMaxX) edgeMaxX = e.x
-                        edgeDebugUpdate("EDGE SWIPE", e, w)
                         val elapsed = e.eventTime - edgeT0
                         // v1.8.37 fix: NO early vertical disqualify.
                         // The old code killed the candidate on ANY
@@ -3271,13 +3462,10 @@ class MainActivity : Activity() {
                         // every genuine swipe died at birth. The
                         // trigger-moment tests are sufficient on
                         // their own: a vertical scroll can never
-                        // reach dx >= 30% of the width with
-                        // |dx| > 2|dy|.
+                        // reach the 40% end zone with |dx| > |dy|.
                         if (!edgeFired && e.x >= w * 0.40f &&
                             kotlin.math.abs(dx) > kotlin.math.abs(dy) && elapsed < 500) {
                             edgeFired = true
-                            edgeVerdict = "OPENED"
-                            edgeDebugFinal("OPENED", e, w)
                             openLeftMenu()
                             try {
                                 val cancel = MotionEvent.obtain(e.downTime, e.eventTime,
@@ -3289,25 +3477,7 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (edgeCandidate) {
-                        val moved = kotlin.math.max(kotlin.math.abs(edgeMaxDx), kotlin.math.abs(edgeMaxDy))
-                        if (moved > 80f) {
-                            val elapsed = e.eventTime - edgeT0
-                            val why = when {
-                                edgeFired -> "OPENED"
-                                elapsed >= 500 -> "too slow (${elapsed}ms, limit 500)"
-                                edgeMaxX < w * 0.40f -> "didn't reach end zone (max x=${edgeMaxX.toInt()}px, need ${(w * 0.40f).toInt()}px)"
-                                else -> "too vertical (dx=${edgeMaxDx.toInt()} dy=${edgeMaxDy.toInt()})"
-                            }
-                            if (prefs.getBoolean("gesture_debug", true))
-                                Toast.makeText(this, "Edge swipe: $why", Toast.LENGTH_LONG).show()
-                            if (!edgeFired) edgeDebugFinal(why, e, w)
-                            else edgeDebugView?.let { it.removeCallbacks(edgeHideRun); it.postDelayed(edgeHideRun, 1600) }
-                        }
-                    }
-                    edgeCandidate = false
-                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> edgeCandidate = false
             }
         }
         return super.dispatchTouchEvent(e)
@@ -3373,7 +3543,11 @@ class MainActivity : Activity() {
         // keeps listening after this activity is gone.
         BtSync.onLinkReceived = null
         uiHandler.removeCallbacks(hideRunnable)
-        if (::web.isInitialized) web.destroy()
+        if (::tabStack.isInitialized) {
+            for (i in 0 until tabStack.childCount) {
+                (tabStack.getChildAt(i) as? WebView)?.let { try { it.destroy() } catch (e: Exception) { } }
+            }
+        }
         super.onDestroy()
     }
 }
