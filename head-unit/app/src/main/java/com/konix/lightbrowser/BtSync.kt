@@ -61,12 +61,17 @@ object BtSync {
 
     private val SERVICE_UUID: UUID = UUID.fromString("0000b10b-0000-1000-8000-00805f9b34fb")
     private const val SERVICE_NAME = "KoniX Sync"
-    private const val MAX_FRAME = 1_000_000
+    private const val MAX_FRAME = 4_000_000  // 1 MB until v1.8.56; a full profile (item 3) can exceed it
 
     @Volatile private var serverSocket: BluetoothServerSocket? = null
 
     /** Set by MainActivity: a link received over Bluetooth opens here. */
     @Volatile var onLinkReceived: ((String) -> Unit)? = null
+
+    /** Full profile received (v1.8.57, his item 3): MainActivity
+     *  registers this and routes the JSON into its normal import
+     *  confirmation — nothing is applied by the transport itself. */
+    @Volatile var onProfileReceived: ((String) -> Unit)? = null
 
     // ---------------- entry ----------------
 
@@ -322,7 +327,7 @@ object BtSync {
                 act.runOnUiThread {
                     try {
                         statusRef.set(AlertDialog.Builder(act)
-                            .setTitle(if (kind == "link") "Sending link" else "Sending cookies")
+                            .setTitle(when (kind) { "link" -> "Sending link"; "profile" -> "Sending profile"; else -> "Sending cookies" })
                             .setMessage("Connected to ${deviceName(device)}.\n\nCode: $code\n\n" +
                                 "Accept on the other device only if it shows the same code.")
                             .setNegativeButton("Cancel") { _, _ ->
@@ -340,6 +345,7 @@ object BtSync {
                     .put("code", code)
                 if (kind == "cookies") hello.put("count", packet.optJSONObject("cookies")?.length() ?: 0)
                 if (kind == "link") hello.put("title", packet.optString("title"))
+                if (kind == "profile") hello.put("count", packet.optInt("sites"))
                 writeFrame(out, hello.toString().toByteArray(Charsets.UTF_8))
                 val resp = JSONObject(String(readFrame(inp), Charsets.UTF_8))
                 if (!resp.optBoolean("accept", false)) {
@@ -352,6 +358,8 @@ object BtSync {
                 dismissStatus()
                 if (kind == "link") {
                     toast(act, "Link sent to ${deviceName(device)}")
+                } else if (kind == "profile") {
+                    toast(act, "Profile sent to ${deviceName(device)}")
                 } else {
                     val n = ack.optInt("ack", -1)
                     toast(act, if (n >= 0) "Cookies sent — applied for $n sites on ${deviceName(device)}"
@@ -368,6 +376,15 @@ object BtSync {
 
     /** Share the current page's link with the other KoniX (v1.8.19):
      *  same channel and code-accept as cookies; the receiver opens it. */
+    /** Full-profile send (v1.8.57, his item 3): same channel and
+     *  code-accept as cookies; the packet carries the backup JSON
+     *  built by MainActivity (already site-filtered there). */
+    fun sendProfile(act: Activity, prefs: SharedPreferences, json: String, sites: Int) {
+        val adapter = try { gate(act) } catch (e: Exception) { null } ?: return
+        val packet = JSONObject().put("profile", json).put("sites", sites)
+        pickDevice(act, adapter) { dev -> doSend(act, adapter, dev, "profile", packet) }
+    }
+
     fun sendLink(act: Activity, prefs: SharedPreferences, url: String?, title: String?) {
         if (url.isNullOrBlank()) { toast(act, "No page loaded"); return }
         val adapter = try { gate(act) } catch (e: Exception) { null } ?: return
@@ -587,6 +604,11 @@ object BtSync {
                             .setMessage("$name wants to stream its live location to this device.\n\nCode: $code\n\n" +
                                 "Accept only if the same code shows on the sending device.\n\n" +
                                 "While it streams, this browser can use that location (Tools > Location source: Bluetooth).")
+                    } else if (kind == "profile") {
+                        b.setTitle("Receive profile?")
+                            .setMessage("$name wants to send a full browser profile (settings, bookmarks, scripts, tabs and cookies for $count sites).\n\nCode: $code\n\n" +
+                                "Accept only if the same code shows on the sending device.\n\n" +
+                                "You will get a separate Import confirmation before anything is applied.")
                     } else if (kind == "link") {
                         b.setTitle("Open link from $name?")
                             .setMessage("${hello.optString("title")}\n\nAccept to open this link here.\n\nCode: $code\n\n" +
@@ -634,6 +656,17 @@ object BtSync {
                     else {
                         prefs.edit().putString("bt_pending_link", url).apply()
                         toast(act, "Link received from $name — open the browser to view it")
+                    }
+                }
+            } else if (kind == "profile") {
+                val json = packet.optString("profile")
+                writeFrame(out, JSONObject().put("ack", 1).toString().toByteArray(Charsets.UTF_8))
+                if (json.isNotBlank()) {
+                    val cb = onProfileReceived
+                    if (cb != null) act.runOnUiThread { try { cb(json) } catch (e: Exception) { } }
+                    else {
+                        prefs.edit().putString("bt_pending_profile", json).apply()
+                        toast(act, "Profile received from $name — open the browser to import it")
                     }
                 }
             } else {

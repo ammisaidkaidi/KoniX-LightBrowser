@@ -620,6 +620,7 @@ class MainActivity : Activity() {
     private val REQ_FILE = 4243
     private val REQ_LOCATION = 4244
     private val REQ_IMPORT = 4245
+    private val REQ_APPLOCK = 4261
     private val REQ_STORAGE = 4246
     private val uiHandler = Handler(Looper.getMainLooper())
     private var barsHidden = false
@@ -650,6 +651,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         installCrashCatcher()
         prefs = getSharedPreferences("lb_prefs", MODE_PRIVATE)
+        applySecureFlag()
         ImageQueue.setLimit(prefs.getInt("imgq_limit", ImageQueue.DEFAULT_LIMIT))
         // v1.6.0 migration: v1.4.0's ScriptsActivity mistakenly wrote scripts
         // to a "lb" prefs file while the browser reads "lb_prefs" — rescue any
@@ -688,6 +690,14 @@ class MainActivity : Activity() {
             uiHandler.postDelayed({
                 if (::web.isInitialized) try { web.loadUrl(pending) } catch (e: Exception) { }
             }, 800)
+        }
+        // Profile over Bluetooth (v1.8.57, his item 3): the receiver
+        // lands in the normal import confirmation — nothing applies
+        // without the user's Import tap there.
+        BtSync.onProfileReceived = { json -> applyImport(json) }
+        prefs.getString("bt_pending_profile", null)?.let { pending ->
+            prefs.edit().remove("bt_pending_profile").apply()
+            uiHandler.postDelayed({ try { applyImport(pending) } catch (e: Exception) { } }, 900)
         }
         // Location hub (v1.8.23): providers register here (device,
         // bluetooth; future live APIs slot into LocHub). Watch events
@@ -1187,6 +1197,13 @@ class MainActivity : Activity() {
      *  (the head unit's font cannot be trusted with bullet glyphs). */
     // ---------- location bridge (v1.8.23) ----------
     private var locBridgeOn = false
+
+    // App lock (v1.8.57, his item 1 — optional, default OFF)
+    private var lockView: View? = null
+    private var lockPausedAt = 0L
+    private var lockPrompting = false
+    private var lockColdChecked = false
+    private var fpCancel: android.os.CancellationSignal? = null
     private val kxLoc = KxLocBridge()
 
     /** The KxLoc pull bridge exists only while a non-device location
@@ -1858,6 +1875,134 @@ class MainActivity : Activity() {
 
     // ---------- menu ----------
     private fun onOff(k: String) = if (prefs.getBoolean(k, false)) "ON" else "OFF"
+
+    /** Screen-capture protection (v1.8.57, his item 1): FLAG_SECURE
+     *  on the window — no screenshots, no screen recording, black
+     *  recents thumbnail. Default ON. The app's own Screenshot tool
+     *  goes blank while it is on: the system blocks everyone,
+     *  including us (disclosed in the task list). */
+    private fun applySecureFlag() {
+        try {
+            if (prefs.getBoolean("secure_screen", true))
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            else
+                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } catch (e: Exception) { }
+    }
+
+    /** An unlock method = a secure device credential (PIN/pattern/
+     *  password) or an enrolled fingerprint on a present sensor.
+     *  The app lock refuses to arm without one — the no-lockout
+     *  rule: never let the user arm a lock the device cannot open. */
+    private fun hasUnlockMethod(): Boolean {
+        try {
+            val km = getSystemService(android.app.KeyguardManager::class.java)
+            if (km?.isKeyguardSecure == true) return true
+        } catch (e: Exception) { }
+        try {
+            @Suppress("DEPRECATION")
+            val fm = getSystemService(android.hardware.fingerprint.FingerprintManager::class.java)
+            @Suppress("DEPRECATION")
+            if (fm != null && fm.isHardwareDetected && fm.hasEnrolledFingerprints()) return true
+        } catch (e: Exception) { }
+        return false
+    }
+
+    private fun showLock() {
+        if (lockView != null) return
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            isClickable = true
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+        }
+        col.addView(TextView(this).apply {
+            text = "KoniX is locked"; textSize = 20f; setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+        })
+        col.addView(TextView(this).apply {
+            text = "Unlock to continue"; textSize = 14f
+            setTextColor(Color.parseColor("#9A9AA0")); gravity = android.view.Gravity.CENTER
+            setPadding(0, kxPad(8), 0, kxPad(24))
+        })
+        val btn = Button(this).apply {
+            text = "Unlock"
+            setOnClickListener { promptUnlock() }
+        }
+        konixBtn(btn)
+        col.addView(btn, LinearLayout.LayoutParams(kxDp(200), LinearLayout.LayoutParams.WRAP_CONTENT))
+        frame.addView(col, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            .apply { gravity = android.view.Gravity.CENTER })
+        (window.decorView as? android.view.ViewGroup)?.addView(frame, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        lockView = frame
+    }
+
+    private fun promptUnlock() {
+        if (lockView == null || lockPrompting) return
+        // Fingerprint first when the hardware and an enrolled
+        // finger exist; any hard error (including the system's
+        // lockout after repeated failures) falls back to the
+        // device credential.
+        try {
+            @Suppress("DEPRECATION")
+            val fm = getSystemService(android.hardware.fingerprint.FingerprintManager::class.java)
+            @Suppress("DEPRECATION")
+            if (fm != null && fm.isHardwareDetected && fm.hasEnrolledFingerprints()) {
+                lockPrompting = true
+                val cancel = android.os.CancellationSignal()
+                fpCancel = cancel
+                @Suppress("DEPRECATION")
+                fm.authenticate(null, cancel, 0,
+                    object : android.hardware.fingerprint.FingerprintManager.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            result: android.hardware.fingerprint.FingerprintManager.AuthenticationResult?) {
+                            lockPrompting = false; unlockApp()
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            lockPrompting = false
+                            if (errorCode != android.hardware.fingerprint.FingerprintManager.FINGERPRINT_ERROR_CANCELED)
+                                promptDeviceCredential()
+                        }
+                        override fun onAuthenticationFailed() { }
+                    },
+                    android.os.Handler(android.os.Looper.getMainLooper()))
+                return
+            }
+        } catch (e: Exception) { lockPrompting = false }
+        promptDeviceCredential()
+    }
+
+    private fun promptDeviceCredential() {
+        if (lockView == null || lockPrompting) return
+        try {
+            val km = getSystemService(android.app.KeyguardManager::class.java)
+            val intent = km?.createConfirmDeviceCredentialIntent("KoniX Light Browser", "Unlock to continue")
+            if (intent != null) {
+                lockPrompting = true
+                startActivityForResult(intent, REQ_APPLOCK)
+            } else {
+                // The device lost its credential after the lock was
+                // armed — never trap the user: disarm and open.
+                prefs.edit().putBoolean("app_lock", false).apply()
+                Toast.makeText(this, "App lock turned OFF — this device has no unlock method", Toast.LENGTH_LONG).show()
+                unlockApp()
+            }
+        } catch (e: Exception) { lockPrompting = false }
+    }
+
+    private fun unlockApp() {
+        try { fpCancel?.cancel() } catch (e: Exception) { }
+        fpCancel = null
+        lockPrompting = false
+        lockPausedAt = 0L
+        val v = lockView ?: return
+        lockView = null
+        try { (v.parent as? android.view.ViewGroup)?.removeView(v) } catch (e: Exception) { }
+    }
     private fun onOffDefault(k: String) = if (prefs.getBoolean(k, true)) "ON" else "OFF"
 
     /** Grouped menu renderer (v1.8.4): sections separated by divider
@@ -2271,6 +2416,11 @@ class MainActivity : Activity() {
         if (requestCode == KoniXBridge.REQ_CAPTURE || requestCode == KoniXBridge.REQ_PICK ||
             requestCode == KoniXBridge.REQ_BT_ENABLE) {
             if (::bridge.isInitialized) bridge.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        if (requestCode == REQ_APPLOCK) {
+            lockPrompting = false
+            if (resultCode == RESULT_OK) unlockApp()
             return
         }
         if (requestCode == REQ_IMPORT && resultCode == RESULT_OK && data?.data != null) {
@@ -2990,9 +3140,13 @@ class MainActivity : Activity() {
         return created.size
     }
 
-    private fun exportBackup() {
-        try {
-            val root = JSONObject()
+    /** The full-profile backup as JSON (v1.8.52; site filtering
+     *  added v1.8.57 for the Bluetooth send, his item 3): hosts in
+     *  [exclude] lose their cookies, their per-site settings and
+     *  their cookie-vault entries; everything else is not
+     *  site-scoped and is always included whole. */
+    private fun buildBackupJson(exclude: Set<String>): JSONObject {
+        val root = JSONObject()
             val bm = JSONArray()
             for ((t, u) in loadEntries("bookmarks")) bm.put(JSONArray().put(t).put(u))
             root.put("bookmarks", bm)
@@ -3012,7 +3166,7 @@ class MainActivity : Activity() {
             // plugin rules and per-site script storage — a reinstall used
             // to lose all of these (and with the cookies, every login).
             val ck = JSONObject()
-            for ((k, v) in prefs.all) if (k.startsWith("cookies_") && v is String) ck.put(k.removePrefix("cookies_"), v)
+            for ((k, v) in prefs.all) if (k.startsWith("cookies_") && v is String && k.removePrefix("cookies_") !in exclude) ck.put(k.removePrefix("cookies_"), v)
             if (ck.length() > 0) root.put("cookies", ck)
             val grants = JSONArray()
             for (k in prefs.all.keys) if (k.startsWith("kxgrant_")) grants.put(k)
@@ -3036,12 +3190,19 @@ class MainActivity : Activity() {
                 if (prefs.contains(k)) setB.put(k, prefs.getBoolean(k, false))
             for (k in listOf("imgq_limit", "loc_interval_sec"))
                 if (prefs.contains(k)) setI.put(k, prefs.getInt(k, 0))
-            for (k in listOf("loc_source", "translate_lang", "autoclear_sites", "nosw_sites"))
+            for (k in listOf("loc_source", "translate_lang"))
                 prefs.getString(k, null)?.let { setS.put(k, it) }
+            for (k in listOf("autoclear_sites", "nosw_sites")) {
+                val rawList = prefs.getString(k, null) ?: continue
+                val kept = rawList.split("\n").map { it.trim() }.filter { it.isNotEmpty() && it !in exclude }
+                if (kept.isNotEmpty()) setS.put(k, kept.joinToString("\n"))
+            }
             for ((k, v) in prefs.all) {
                 if (v !is Boolean) continue
-                if (k.startsWith("adblock_off_") || k.startsWith("fonts_ok_") ||
-                    k.startsWith("ua_site_") || k.startsWith("lite_site_")) setB.put(k, v)
+                val pfx = listOf("adblock_off_", "fonts_ok_", "ua_site_", "lite_site_")
+                    .firstOrNull { k.startsWith(it) } ?: continue
+                if (k.removePrefix(pfx) in exclude) continue
+                setB.put(k, v)
             }
             root.put("settings", JSONObject().put("b", setB).put("i", setI).put("s", setS))
             val tGroups = JSONArray()
@@ -3055,15 +3216,63 @@ class MainActivity : Activity() {
                 val vaultFile = File(filesDir, "cookie_backups.json")
                 if (vaultFile.exists()) {
                     val arr = JSONObject(vaultFile.readText()).optJSONArray("backups")
-                    if (arr != null && arr.length() > 0) root.put("cookie_vault", arr)
+                    if (arr != null && arr.length() > 0) {
+                        if (exclude.isEmpty()) root.put("cookie_vault", arr)
+                        else {
+                            val keptArr = JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val b = arr.optJSONObject(i) ?: continue
+                                val bSites = b.optJSONObject("sites") ?: continue
+                                val ns = JSONObject()
+                                val kit = bSites.keys()
+                                while (kit.hasNext()) { val h = kit.next(); if (h !in exclude) ns.put(h, bSites.opt(h)) }
+                                if (ns.length() > 0) keptArr.put(JSONObject()
+                                    .put("name", b.optString("name")).put("at", b.optLong("at"))
+                                    .put("global", b.optBoolean("global")).put("sites", ns))
+                            }
+                            if (keptArr.length() > 0) root.put("cookie_vault", keptArr)
+                        }
+                    }
                 }
             } catch (e: Exception) { }
+        return root
+    }
+
+    private fun exportBackup() {
+        try {
             val f = File(DownloadManager.downloadDir(this), "konix_browser_backup.json")
-            f.writeText(root.toString(2))
+            f.writeText(buildBackupJson(emptySet()).toString(2))
             Toast.makeText(this, "Backup saved: ${f.absolutePath}", Toast.LENGTH_LONG).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Export failed", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** Send the profile over Bluetooth (v1.8.57, his item 3 + his
+     *  condition): sites are chosen individually — a multi-choice
+     *  list, everything ON by default, decides which sites'
+     *  cookies and per-site settings travel. */
+    private fun sendProfileViaBluetooth() {
+        val hosts = knownHosts()
+        if (hosts.isEmpty()) {
+            BtSync.sendProfile(this, prefs, buildBackupJson(emptySet()).toString(), 0)
+            return
+        }
+        val checked = BooleanArray(hosts.size) { true }
+        AlertDialog.Builder(this)
+            .setTitle("Sites to include")
+            .setMultiChoiceItems(hosts.toTypedArray(), checked) { _, i, on -> checked[i] = on }
+            .setPositiveButton("Choose device") { _, _ ->
+                val excluded = hosts.filterIndexed { i, _ -> !checked[i] }.toSet()
+                val json = buildBackupJson(excluded).toString()
+                if (json.toByteArray(Charsets.UTF_8).size > 3_500_000) {
+                    Toast.makeText(this, "Profile too large to send — export it to a file instead", Toast.LENGTH_LONG).show()
+                } else {
+                    BtSync.sendProfile(this, prefs, json, hosts.size - excluded.size)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun importBackupPicker() {
@@ -3364,6 +3573,25 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Background audio " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
+                "Block screenshots & recording: ${if (prefs.getBoolean("secure_screen", true)) "ON" else "OFF"}" to {
+                    val on = !prefs.getBoolean("secure_screen", true)
+                    prefs.edit().putBoolean("secure_screen", on).apply()
+                    applySecureFlag()
+                    Toast.makeText(this, "Screen capture " + if (on) "blocked" else "allowed", Toast.LENGTH_SHORT).show()
+                    showTools()
+                },
+                "App lock: ${onOff("app_lock")}" to {
+                    val on = !prefs.getBoolean("app_lock", false)
+                    if (on && !hasUnlockMethod()) {
+                        // No-lockout rule (v1.8.57): refuse to arm.
+                        Toast.makeText(this, "No unlock method on this device — set a device PIN/pattern or enroll a fingerprint first", Toast.LENGTH_LONG).show()
+                    } else {
+                        prefs.edit().putBoolean("app_lock", on).apply()
+                        if (!on) unlockApp()
+                        Toast.makeText(this, "App lock " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
+                    }
+                    showTools()
+                },
                 "Image queue (max ${prefs.getInt("imgq_limit", 4)} at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
                     val on = !prefs.getBoolean("imgq_on", true)
                     prefs.edit().putBoolean("imgq_on", on).apply()
@@ -3400,7 +3628,8 @@ class MainActivity : Activity() {
                 "Sync cookies via Bluetooth..." to { BtSync.showSync(this@MainActivity, prefs) },
                 "Ad-block list..." to { showAdBlockList() },
                 "Export backup" to { exportBackup() },
-                "Import backup" to { importBackupPicker() }
+                "Import backup" to { importBackupPicker() },
+                "Send profile via Bluetooth..." to { sendProfileViaBluetooth() }
             )
         )
     }
@@ -4618,6 +4847,7 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(code: Int, e: KeyEvent?): Boolean {
+        if (lockView != null) return true  // the app lock swallows every key, Back included
         if (code == KeyEvent.KEYCODE_BACK && ::web.isInitialized && web.canGoBack()) { web.goBack(); return true }
         return super.onKeyDown(code, e)
     }
@@ -4625,6 +4855,7 @@ class MainActivity : Activity() {
         super.onPause()
         if (BtSync.uiHost === this) BtSync.uiHost = null
         activityResumed = false
+        if (prefs.getBoolean("app_lock", false)) lockPausedAt = System.currentTimeMillis()
         if (::web.isInitialized) {
             try { checkpointTabStates() } catch (e: Exception) { }
             // Background audio (v1.8.53, his pick 3): with the Tools
@@ -4653,6 +4884,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        // App lock (v1.8.57): cover on cold start, relock after
+        // 30 s away, and prompt whenever the cover is up.
+        if (prefs.getBoolean("app_lock", false)) {
+            if (!lockColdChecked) { lockColdChecked = true; showLock() }
+            else if (lockView == null && lockPausedAt > 0L &&
+                System.currentTimeMillis() - lockPausedAt > 30_000L) showLock()
+            if (lockView != null) promptUnlock()
+        }
         // v1.8.21: the Bluetooth receiver lives in BtListenService
         // (auto-start, listens with the browser closed). Here we only
         // register as its dialog host, make sure it is running, and
@@ -4701,6 +4940,7 @@ class MainActivity : Activity() {
         // v1.8.21: the listening service owns the BT server now — it
         // keeps listening after this activity is gone.
         BtSync.onLinkReceived = null
+        BtSync.onProfileReceived = null
         uiHandler.removeCallbacks(hideRunnable)
         if (::tabStack.isInitialized) {
             for (i in 0 until tabStack.childCount) {
