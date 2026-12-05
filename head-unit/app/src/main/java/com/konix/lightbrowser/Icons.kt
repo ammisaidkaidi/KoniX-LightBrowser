@@ -18,7 +18,7 @@ import android.graphics.drawable.BitmapDrawable
  * and scaled to ~84% of the canvas so they sit smaller and cleaner.
  */
 object Icons {
-    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC }
+    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE }
 
     fun get(ctx: Context, kind: Kind, dp: Int = 24, raw: Boolean = false): BitmapDrawable {
         val density = ctx.resources.displayMetrics.density
@@ -98,6 +98,24 @@ object Icons {
             Kind.VIDEO -> {
                 c.drawRoundRect(RectF(0.17f * S, 0.29f * S, 0.83f * S, 0.71f * S), 0.08f * S, 0.08f * S, stroke)
                 tri(0.43f, 0.40f, 0.43f, 0.60f, 0.65f, 0.50f)
+            }
+            Kind.BOOKMARK -> {
+                // ribbon bookmark: outline with the notch at the bottom
+                line(0.33f, 0.20f, 0.67f, 0.20f); line(0.67f, 0.20f, 0.67f, 0.80f)
+                line(0.67f, 0.80f, 0.50f, 0.63f); line(0.50f, 0.63f, 0.33f, 0.80f)
+                line(0.33f, 0.80f, 0.33f, 0.20f)
+            }
+            Kind.HISTORY -> {
+                // clock face with two hands
+                c.drawCircle(0.50f * S, 0.50f * S, 0.31f * S, stroke)
+                line(0.50f, 0.50f, 0.50f, 0.31f)
+                line(0.50f, 0.50f, 0.65f, 0.58f)
+            }
+            Kind.CODE -> {
+                // </> brackets with a slash
+                line(0.38f, 0.32f, 0.24f, 0.50f); line(0.24f, 0.50f, 0.38f, 0.68f)
+                line(0.62f, 0.32f, 0.76f, 0.50f); line(0.76f, 0.50f, 0.62f, 0.68f)
+                line(0.56f, 0.28f, 0.44f, 0.72f)
             }
             Kind.RADIO -> {
                 line(0.52f, 0.51f, 0.78f, 0.22f)

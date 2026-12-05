@@ -441,7 +441,7 @@ class MainActivity : Activity() {
             contentDescription = "Show bars / menu"
             visibility = View.VISIBLE
             setOnClickListener { onHandleTap() }
-            setOnLongClickListener { showMenu(); true }
+            setOnLongClickListener { showWheel(); true }
         }
         frame.addView(semiBtn)
         updateHandleTint()
@@ -1475,6 +1475,67 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null)
             .show()
         field.requestFocus()
+    }
+
+    // ---------- the Orbit wheel (v1.8.28, plug-in: built only when opened) ----------
+
+    private var wheelView: KxWheelView? = null
+
+    private fun closeWheel() {
+        wheelView?.let { rootLayout?.removeView(it) }
+        wheelView = null
+    }
+
+    /** Level 1: the 5 quick sites (same labels/URLs/icons as the
+     *  quick bar). Centre tap: level 2 — Menu, Bookmarks, Downloads,
+     *  History, Scripts (Achour's order). Long-press a site slice
+     *  edits it, like the bar. */
+    private fun showWheel(level: Int = 1) {
+        closeWheel()
+        val frame = rootLayout ?: return
+        val w = frame.width; val h = frame.height
+        if (w == 0 || h == 0) return
+        val labels: Array<String>
+        val icons: Array<android.graphics.Bitmap?>
+        val center: android.graphics.Bitmap?
+        if (level == 1) {
+            labels = Array(5) { quickLabel(it) }
+            icons = Array(5) { Icons.get(this, quickIcons[it], 64).bitmap }
+            center = Icons.get(this, Icons.Kind.MENU, 64).bitmap
+        } else {
+            labels = arrayOf("Menu", "Bookmarks", "Downloads", "History", "Scripts")
+            icons = arrayOf(
+                Icons.get(this, Icons.Kind.MENU, 64).bitmap,
+                Icons.get(this, Icons.Kind.BOOKMARK, 64).bitmap,
+                Icons.get(this, Icons.Kind.DOWN, 64).bitmap,
+                Icons.get(this, Icons.Kind.HISTORY, 64).bitmap,
+                Icons.get(this, Icons.Kind.CODE, 64).bitmap)
+            center = Icons.get(this, Icons.Kind.BACK, 64).bitmap
+        }
+        val wheel = KxWheelView(this, w / 2f, h / 2f, kotlin.math.min(w, h) * 0.46f, 0, labels, icons, center)
+        wheel.listener = object : KxWheelView.Listener {
+            override fun onSliceTap(slice: Int) {
+                closeWheel()
+                if (level == 1) {
+                    if (::web.isInitialized) web.loadUrl(quickUrl(slice))
+                } else when (slice) {
+                    0 -> showMenu()
+                    1 -> showBookmarks()
+                    2 -> startActivity(Intent(this@MainActivity, DownloadsActivity::class.java))
+                    3 -> showHistory()
+                    4 -> startActivity(Intent(this@MainActivity, ScriptsActivity::class.java))
+                }
+            }
+            override fun onSliceLongPress(slice: Int) {
+                if (level == 1) { closeWheel(); editQuick(slice) }
+            }
+            override fun onCenterTap() { showWheel(if (level == 1) 2 else 1) }
+            override fun onCenterLongPress() { }
+            override fun onOutsideTap() { closeWheel() }
+        }
+        frame.addView(wheel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        wheelView = wheel
     }
 
     private fun showMenu() {
