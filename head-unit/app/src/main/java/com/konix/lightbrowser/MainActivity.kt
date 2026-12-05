@@ -62,6 +62,7 @@ class MainActivity : Activity() {
             // WebView settings.
             try { cachedUA = v?.settings?.userAgentString } catch (e: Exception) { }
             if (url != null) {
+                if (v != null) applyLiteFor(v, url)
                 if (v == web) updateBridgeFor(url)
                 // Shim early too (v1.7.3) so "start" scripts can use
                 // the kx.* promise API, not just raw window.KoniX.
@@ -231,6 +232,7 @@ class MainActivity : Activity() {
         var view: WebView? = null
         var lastUsed: Long = 0L
         var groupId: Long = 0L
+        var pinned: Boolean = false
     }
 
     // Recursive tab groups (v1.8.42, Achour's spec): a group holds
@@ -257,6 +259,7 @@ class MainActivity : Activity() {
                 .append(t.url.replace('\t', ' ').replace('\n', ' ')).append('\t')
                 .append(t.title.replace('\t', ' ').replace('\n', ' ')).append('\t')
                 .append(if (t.keepAlive) '1' else '0').append('\t').append(t.groupId)
+                .append('\t').append(if (t.pinned) '1' else '0')
         }
         prefs.edit().putString("tabs_data", sb.toString())
             .putLong("tabs_active_id", activeTab?.id ?: -1L).apply()
@@ -279,6 +282,7 @@ class MainActivity : Activity() {
             val id = parts[0].toLongOrNull() ?: continue
             val t = KxTab(id, parts[1], parts[2], parts[3] == "1")
             if (parts.size >= 5) t.groupId = parts[4].toLongOrNull() ?: 0L
+            if (parts.size >= 6) t.pinned = parts[5] == "1"
             tabs.add(t)
             if (id >= nextTabId) nextTabId = id + 1
         }
@@ -490,6 +494,26 @@ class MainActivity : Activity() {
             activeTab = null
             switchTab(tabs.maxByOrNull { it.lastUsed } ?: tabs.last())
         }
+        saveTabs()
+    }
+
+    /** Pin / unpin (v1.8.53, Achour's pick 6): a pinned tab cannot
+     *  be closed from the panel (unpin first), sorts first in its
+     *  group, and is keep-alive — pinning turns keep-alive on
+     *  through the normal path, so the mode-B cap of 3 still
+     *  applies (when the cap refuses, the pin is not applied).
+     *  Unpinning leaves keep-alive as it is. */
+    private fun pinTab(tab: KxTab) {
+        if (tab.pinned) {
+            tab.pinned = false
+            saveTabs()
+            return
+        }
+        if (!tab.keepAlive) {
+            toggleKeepAlive(tab)
+            if (!tab.keepAlive) return
+        }
+        tab.pinned = true
         saveTabs()
     }
 
@@ -2151,14 +2175,16 @@ class MainActivity : Activity() {
             "Allow web fonts for this site",
             "Desktop site for this site",
             "Auto-clear this site's data at exit",
-            "No service worker for this site"
+            "No service worker for this site",
+            "Lite for this site (no images)"
         )
         val state = booleanArrayOf(
             !prefs.getBoolean("adblock_off_$host", false),
             prefs.getBoolean("fonts_ok_$host", false),
             effectiveDesktop(host),
             siteList("autoclear_sites").contains(host),
-            siteList("nosw_sites").contains(host)
+            siteList("nosw_sites").contains(host),
+            prefs.getBoolean("lite_site_$host", false)
         )
         val dlg = AlertDialog.Builder(this)
             .setTitle("Site settings \u2014 $host")
@@ -2169,6 +2195,7 @@ class MainActivity : Activity() {
                     2 -> { prefs.edit().putBoolean("ua_site_$host", isChecked).apply(); reloadNeeded = true }
                     3 -> setSiteListMembership("autoclear_sites", host, isChecked)
                     4 -> setSiteListMembership("nosw_sites", host, isChecked)
+                    5 -> { prefs.edit().putBoolean("lite_site_$host", isChecked).apply(); reloadNeeded = true }
                 }
             }
             .setNeutralButton("Back up cookies") { _, _ -> showCookieBackups() }
@@ -2605,6 +2632,23 @@ class MainActivity : Activity() {
     }
 
     // ---------- per-site desktop/mobile memory (v1.6.0) ----------
+    /** Lite for a host (v1.8.53, his pick 12): the global Lite
+     *  mode, or the site's own switch (pref lite_site_<host>, set
+     *  in Site settings). */
+    private fun effectiveLite(host: String): Boolean =
+        prefs.getBoolean("lite_mode", false) || prefs.getBoolean("lite_site_$host", false)
+
+    private fun applyLiteFor(v: WebView, url: String) {
+        val h = try { android.net.Uri.parse(url).host } catch (e: Exception) { null } ?: return
+        val want = effectiveLite(h)
+        try {
+            if (v.settings.blockNetworkImage != want) {
+                v.settings.blockNetworkImage = want
+                v.settings.loadsImagesAutomatically = !want
+            }
+        } catch (e: Exception) { }
+    }
+
     private fun effectiveDesktop(host: String): Boolean =
         if (prefs.contains("ua_site_$host")) prefs.getBoolean("ua_site_$host", false)
         else prefs.getBoolean("desktop_ua", false)
@@ -2984,7 +3028,7 @@ class MainActivity : Activity() {
             for ((k, v) in prefs.all) {
                 if (v !is Boolean) continue
                 if (k.startsWith("adblock_off_") || k.startsWith("fonts_ok_") ||
-                    k.startsWith("ua_site_")) setB.put(k, v)
+                    k.startsWith("ua_site_") || k.startsWith("lite_site_")) setB.put(k, v)
             }
             root.put("settings", JSONObject().put("b", setB).put("i", setI).put("s", setS))
             val tGroups = JSONArray()
@@ -3290,6 +3334,12 @@ class MainActivity : Activity() {
                     val on = !prefs.getBoolean("click_play", false)
                     prefs.edit().putBoolean("click_play", on).apply()
                     web.settings.mediaPlaybackRequiresUserGesture = on
+                    showTools()
+                },
+                "Background audio: ${onOff("bg_audio")}" to {
+                    val on = !prefs.getBoolean("bg_audio", false)
+                    prefs.edit().putBoolean("bg_audio", on).apply()
+                    Toast.makeText(this, "Background audio " + if (on) "ON" else "OFF", Toast.LENGTH_SHORT).show()
                     showTools()
                 },
                 "Image queue (max ${prefs.getInt("imgq_limit", 4)} at a time): ${onOffDefault("imgq_on")} — ${ImageQueue.status()}" to {
@@ -3796,6 +3846,8 @@ class MainActivity : Activity() {
         leftTabsGrid = null
         leftTabsTitle = null
         leftCloseGroupBtn = null
+        leftSearchField = null
+        leftTabQuery = ""
     }
 
     /** A panel sliding in from the left edge, carrying the main
@@ -3804,6 +3856,8 @@ class MainActivity : Activity() {
     private var leftTabsGrid: GridLayout? = null
     private var leftTabsTitle: TextView? = null
     private var leftCloseGroupBtn: View? = null
+    private var leftSearchField: EditText? = null
+    private var leftTabQuery: String = ""
     private var leftPanelW: Int = 0
 
     private fun groupOf(id: Long): KxGroup? = tabGroups.firstOrNull { it.id == id }
@@ -4222,35 +4276,7 @@ class MainActivity : Activity() {
             return disc
         }
 
-        for (g in childGroups(currentGroupId)) {
-            val cell = cellBase()
-            val first = firstTabOf(g.id)
-            val fhost = first?.let { try { android.net.Uri.parse(it.url).host?.lowercase() } catch (e: Exception) { null } }
-            cell.addView(discWithIcon(fhost, g.name.firstOrNull()?.uppercase() ?: "?",
-                palette[kotlin.math.abs(g.name.hashCode()) % palette.size], square = true))
-            val count = childTabs(g.id).size + childGroups(g.id).size
-            labelOf(cell, g.name + if (count > 0) " ($count)" else "", gold = false)
-            cell.setOnClickListener { currentGroupId = g.id; renderLeftTabs() }
-            cell.setOnLongClickListener {
-                val opts = arrayOf("Rename group", "Delete group (contents move to the parent)")
-                AlertDialog.Builder(this).setTitle(g.name).setItems(opts) { _, which ->
-                    if (which == 0) {
-                        promptGroupName("Rename group", g.name) { newName ->
-                            g.name = newName; saveTabs(); renderLeftTabs()
-                        }
-                    } else {
-                        for (t in tabs) if (t.groupId == g.id) t.groupId = g.parentId
-                        for (sub in tabGroups) if (sub.parentId == g.id) sub.parentId = g.parentId
-                        tabGroups.remove(g)
-                        saveTabs(); renderLeftTabs()
-                        Toast.makeText(this, "Group deleted — its contents moved up", Toast.LENGTH_SHORT).show()
-                    }
-                }.show()
-                true
-            }
-            grid.addView(cell)
-        }
-        for (t in childTabs(currentGroupId)) {
+        fun tabCell(t: KxTab): LinearLayout {
             val cell = cellBase()
             val host = try { android.net.Uri.parse(t.url).host?.lowercase() } catch (e: Exception) { null }
             val name = domainLabel(host ?: "")
@@ -4279,6 +4305,19 @@ class MainActivity : Activity() {
                     }
                 })
             }
+            if (t.pinned) {
+                // v1.8.53 (Achour): a pinned tab is marked with a
+                // gold dot on the other corner of its disc.
+                val pinDotPx = kxDp(26)
+                disc.addView(View(this).apply {
+                    layoutParams = FrameLayout.LayoutParams(pinDotPx, pinDotPx, Gravity.TOP or Gravity.LEFT)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#C9A35F"))
+                        setStroke(kxDp(3).coerceAtLeast(2), Color.parseColor("#141416"))
+                    }
+                })
+            }
             cell.addView(disc)
             val label = t.title.takeIf { it.isNotBlank() } ?: name
             labelOf(cell, label, gold = t == activeTab)
@@ -4286,18 +4325,70 @@ class MainActivity : Activity() {
             cell.setOnLongClickListener {
                 val opts = arrayOf("Close tab",
                     if (t.keepAlive) "Keep alive: ON (tap to turn off)" else "Keep alive: OFF (tap to turn on)",
+                    if (t.pinned) "Unpin tab" else "Pin tab",
                     "Move to group...")
                 AlertDialog.Builder(this).setTitle(label).setItems(opts) { _, which ->
                     when (which) {
-                        0 -> { closeLeftMenu(); closeTab(t) }
+                        0 -> if (t.pinned) {
+                            Toast.makeText(this, "Tab is pinned \u2014 unpin it first", Toast.LENGTH_SHORT).show()
+                        } else { closeLeftMenu(); closeTab(t) }
                         1 -> { toggleKeepAlive(t); renderLeftTabs() }
+                        2 -> { pinTab(t); renderLeftTabs() }
                         else -> showMoveToGroup(t)
+                    }
+                }.show()
+                true
+            }
+            return cell
+        }
+
+        // Tab search (v1.8.53): with a query, the grid shows the
+        // matching tabs from ALL groups as a flat list.
+        val query = leftTabQuery.trim()
+        if (query.isNotEmpty()) {
+            leftTabsTitle?.text = "Search: $query"
+            leftCloseGroupBtn?.let { it.alpha = 0.35f; it.isEnabled = false }
+            val matches = tabs.filter {
+                it.title.contains(query, ignoreCase = true) || it.url.contains(query, ignoreCase = true)
+            }
+            for (t in matches) grid.addView(tabCell(t))
+            if (matches.isEmpty()) {
+                val cell = cellBase()
+                grid.addView(cell)
+                labelOf(cell, "No tab matches \"$query\"", gold = false)
+            }
+            return
+        }
+
+        for (g in childGroups(currentGroupId)) {
+            val cell = cellBase()
+            val first = firstTabOf(g.id)
+            val fhost = first?.let { try { android.net.Uri.parse(it.url).host?.lowercase() } catch (e: Exception) { null } }
+            cell.addView(discWithIcon(fhost, g.name.firstOrNull()?.uppercase() ?: "?",
+                palette[kotlin.math.abs(g.name.hashCode()) % palette.size], square = true))
+            val count = childTabs(g.id).size + childGroups(g.id).size
+            labelOf(cell, g.name + if (count > 0) " ($count)" else "", gold = false)
+            cell.setOnClickListener { currentGroupId = g.id; renderLeftTabs() }
+            cell.setOnLongClickListener {
+                val opts = arrayOf("Rename group", "Delete group (contents move to the parent)")
+                AlertDialog.Builder(this).setTitle(g.name).setItems(opts) { _, which ->
+                    if (which == 0) {
+                        promptGroupName("Rename group", g.name) { newName ->
+                            g.name = newName; saveTabs(); renderLeftTabs()
+                        }
+                    } else {
+                        for (t in tabs) if (t.groupId == g.id) t.groupId = g.parentId
+                        for (sub in tabGroups) if (sub.parentId == g.id) sub.parentId = g.parentId
+                        tabGroups.remove(g)
+                        saveTabs(); renderLeftTabs()
+                        Toast.makeText(this, "Group deleted — its contents moved up", Toast.LENGTH_SHORT).show()
                     }
                 }.show()
                 true
             }
             grid.addView(cell)
         }
+        for (t in childTabs(currentGroupId).sortedWith(compareByDescending { it.pinned })) grid.addView(tabCell(t))
         if (childGroups(currentGroupId).isEmpty() && childTabs(currentGroupId).isEmpty()) {
             val cell = cellBase()
             grid.addView(cell)
@@ -4394,6 +4485,35 @@ class MainActivity : Activity() {
         leftCloseGroupBtn = closeBtn
         topBar.addView(closeBtn)
         panel.addView(topBar)
+        // Tab search (v1.8.53, his pick 5): a filter row under the
+        // group bar. Typing switches the grid to the matching tabs
+        // from ALL groups; clearing restores the group view.
+        leftTabQuery = ""
+        val searchBox = EditText(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = kxPad(6); rightMargin = kxPad(6); bottomMargin = kxPad(8)
+            }
+            hint = "Search tabs..."
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setSingleLine(true)
+            setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
+            background = GradientDrawable().apply {
+                cornerRadius = kxDp(12).toFloat()
+                setColor(Color.parseColor("#26262B"))
+            }
+        }
+        searchBox.addTextChangedListener(object : android.text.TextWatcher {
+            override fun afterTextChanged(e: android.text.Editable?) {
+                leftTabQuery = e?.toString() ?: ""
+                renderLeftTabs()
+            }
+            override fun beforeTextChanged(cs: CharSequence?, a: Int, b: Int, c: Int) { }
+            override fun onTextChanged(cs: CharSequence?, a: Int, b: Int, c: Int) { }
+        })
+        leftSearchField = searchBox
+        panel.addView(searchBox)
         val grid = GridLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
@@ -4485,11 +4605,19 @@ class MainActivity : Activity() {
         activityResumed = false
         if (::web.isInitialized) {
             try { checkpointTabStates() } catch (e: Exception) { }
-            web.onPause()
-            // v1.8.16 (his speed pick 4): freeze the page's timers too,
-            // so a hidden page stops eating CPU (e.g. while Android
-            // Auto is in front on the same unit).
-            try { web.pauseTimers() } catch (e: Exception) { }
+            // Background audio (v1.8.53, his pick 3): with the Tools
+            // toggle ON, the active view is NOT paused and a
+            // foreground service keeps the process alive, so the
+            // page's audio keeps playing in the background.
+            if (prefs.getBoolean("bg_audio", false)) {
+                try { BgAudioService.start(this@MainActivity, web.url) } catch (e: Exception) { }
+            } else {
+                web.onPause()
+                // v1.8.16 (his speed pick 4): freeze the page's timers too,
+                // so a hidden page stops eating CPU (e.g. while Android
+                // Auto is in front on the same unit).
+                try { web.pauseTimers() } catch (e: Exception) { }
+            }
             try { popupWeb?.onPause(); popupWeb?.pauseTimers() } catch (e: Exception) { }
             if (bridgeRegistered) bridge.fireEvent("pause", null)
         }
@@ -4501,6 +4629,7 @@ class MainActivity : Activity() {
         // (auto-start, listens with the browser closed). Here we only
         // register as its dialog host, make sure it is running, and
         // pick up anything that arrived while the browser was closed.
+        try { BgAudioService.stop(this) } catch (e: Exception) { }
         BtSync.uiHost = this
         try { BtListenService.sync(this) } catch (e: Exception) { }
         try { BtSync.takePending(this, prefs) } catch (e: Exception) { }
