@@ -20,6 +20,7 @@ import android.speech.RecognizerIntent
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.*
@@ -305,6 +306,15 @@ class MainActivity : Activity() {
                             prefs.edit().putString("last_url", url).apply()
                         }
                         recordHistory(url, v?.title)
+                        // v1.8.36 (Achour): save the site's icon in
+                        // the cache at VISIT time, so the editor grid
+                        // already has it — never in private mode.
+                        if (!prefs.getBoolean("private_mode", false)) {
+                            try {
+                                val h = android.net.Uri.parse(url).host?.lowercase()
+                                if (h != null) FavIcons.warm(this@MainActivity, h)
+                            } catch (e: Exception) { }
+                        }
                         if (bridgeRegistered) {
                             try { v?.evaluateJavascript(KoniXBridge.SHIM, null) } catch (e: Exception) { }
                         }
@@ -1577,10 +1587,16 @@ class MainActivity : Activity() {
     }
 
     private fun showMenu() {
+        showGroupedMenu("Menu \u2014 ${AdBlock.blocked} ads/trackers blocked", menuGroups())
+    }
+
+    /** The main menu's groups — shared by the dialog menu and the
+     *  left-edge swipe panel (v1.8.36). */
+    private fun menuGroups(): List<List<Pair<String, () -> Unit>>> {
         val host = try { android.net.Uri.parse(web.url ?: "").host } catch (e: Exception) { null }
         val adOff = host != null && prefs.getBoolean("adblock_off_$host", false)
         val fontsOk = host != null && prefs.getBoolean("fonts_ok_$host", false)
-        showGroupedMenu("Menu \u2014 ${AdBlock.blocked} ads/trackers blocked", listOf(
+        return listOf(
             listOf(
                 "Add bookmark" to {
                     val url = web.url
@@ -1672,7 +1688,7 @@ class MainActivity : Activity() {
                 "Permissions..." to { showPermissions() },
                 "Tools & settings..." to { showTools() }
             )
-        ))
+        )
     }
 
     /** Scripts on this site (v1.7.2): toggle the scripts matching the
@@ -2788,6 +2804,18 @@ class MainActivity : Activity() {
         }
     }
 
+    /** "www.{site}.{tld}" — the grid label (v1.8.36, Achour's
+     *  format): the registrable domain with a www. prefix, using the
+     *  same compound-suffix list as siteName. */
+    private fun domainLabel(host: String): String {
+        val parts = host.lowercase().split('.').filter { it.isNotEmpty() }
+        if (parts.size < 2) return host
+        val compound = setOf("co.uk", "com.au", "co.jp", "com.br", "co.za", "co.in", "com.cn", "com.tw", "co.kr", "com.dz", "com.eg", "com.ma")
+        return if (parts.size >= 3 && compound.contains(parts.takeLast(2).joinToString(".")))
+            "www." + parts.subList(parts.size - 3, parts.size).joinToString(".")
+        else "www." + parts.takeLast(2).joinToString(".")
+    }
+
     /** Full-URL editor overlay, modelled 1:1 on Achour's reference photo:
      *  pure-black screen, one floating dark pill — a "+" (clear, for a new
      *  address) at the left inside it, the editable full URL, a microphone
@@ -2948,7 +2976,7 @@ class MainActivity : Activity() {
                 val disc = FrameLayout(this).apply {
                     layoutParams = LinearLayout.LayoutParams(discPx, discPx)
                 }
-                disc.addView(TextView(this).apply {
+                val letterTv = TextView(this).apply {
                     layoutParams = FrameLayout.LayoutParams(-1, -1)
                     gravity = Gravity.CENTER
                     text = name.firstOrNull()?.uppercase() ?: "?"
@@ -2958,13 +2986,17 @@ class MainActivity : Activity() {
                         shape = GradientDrawable.OVAL
                         setColor(palette[kotlin.math.abs(v.host.hashCode()) % palette.size])
                     }
-                })
+                }
+                disc.addView(letterTv)
                 fun showFav(bmp: android.graphics.Bitmap) {
                     if (!disc.isAttachedToWindow) return
+                    // v1.8.36 (Achour): a real logo REPLACES the letter
+                    // — the letter disc is hidden, not just covered.
+                    letterTv.visibility = View.GONE
                     disc.addView(ImageView(this).apply {
                         layoutParams = FrameLayout.LayoutParams(-1, -1)
-                        setImageBitmap(FavIcons.circle(bmp, discPx))
-                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
                     })
                 }
                 val have = FavIcons.cached(this, v.host)
@@ -2974,7 +3006,7 @@ class MainActivity : Activity() {
                 cell.addView(TextView(this).apply {
                     layoutParams = LinearLayout.LayoutParams(cellW - kxPad(10), -2).apply { topMargin = kxPad(6) }
                     gravity = Gravity.CENTER
-                    text = v.title.takeIf { it.isNotBlank() && it != v.url } ?: name
+                    text = domainLabel(v.host)
                     textSize = 12f; setTextColor(Color.parseColor("#E5E5EA"))
                     maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                 })
@@ -2999,6 +3031,119 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         if (::web.isInitialized) web.saveState(outState)
         super.onSaveInstanceState(outState)
+    }
+
+    // ---------- left menu + left-edge swipe (v1.8.36, Achour's spec) ----------
+
+    private var leftMenuView: View? = null
+
+    private fun closeLeftMenu() {
+        leftMenuView?.let { rootLayout?.removeView(it) }
+        leftMenuView = null
+    }
+
+    /** A panel sliding in from the left edge, carrying the main
+     *  menu's groups (same items, same actions as the dialog menu).
+     *  Tap the scrim or any item to close it. */
+    private fun openLeftMenu() {
+        if (leftMenuView != null) return
+        closeWheel()
+        val frame = rootLayout ?: return
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        val panelW = kotlin.math.min(
+            (resources.displayMetrics.widthPixels * 0.78).toInt(), kxDp(620))
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#141416"))
+            layoutParams = FrameLayout.LayoutParams(panelW, -1, Gravity.LEFT)
+            setPadding(kxPad(8), kxPad(16), kxPad(8), kxPad(16))
+        }
+        panel.addView(TextView(this).apply {
+            text = "Menu"; textSize = 19f; setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(kxPad(20), kxPad(4), kxPad(20), kxPad(12))
+        })
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        menuGroups().forEachIndexed { gi, group ->
+            if (gi > 0) col.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#3A3A3E"))
+                layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply {
+                    topMargin = kxPad(8); bottomMargin = kxPad(8)
+                }
+            })
+            for ((label, action) in group) {
+                col.addView(TextView(this).apply {
+                    text = label; textSize = 17f
+                    setTextColor(Color.parseColor("#EDEDF2"))
+                    setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
+                    setOnClickListener { closeLeftMenu(); action() }
+                })
+            }
+        }
+        panel.addView(ScrollView(this).apply { addView(col) })
+        overlay.addView(panel)
+        overlay.setOnClickListener { closeLeftMenu() }
+        panel.setOnClickListener { /* taps on the panel must not dismiss */ }
+        frame.addView(overlay)
+        leftMenuView = overlay
+        panel.translationX = -panelW.toFloat()
+        panel.animate().translationX(0f).setDuration(220)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+    }
+
+    private var edgeX0 = 0f
+    private var edgeY0 = 0f
+    private var edgeT0 = 0L
+    private var edgeCandidate = false
+    private var edgeFired = false
+
+    /** Achour's smart left-edge swipe: starts in the leftmost 3% of
+     *  the screen width, travels at least 30% of the width
+     *  left-to-right, stays predominantly horizontal (|dx| > 2|dy|),
+     *  and completes in under 500 ms. Every threshold is a percentage
+     *  of the CURRENT screen size, read per gesture, so rotation is
+     *  handled by construction. A gesture that turns vertical
+     *  disqualifies itself, so page scrolling never triggers it; and
+     *  ordinary page touches never begin inside the 3% strip. When it
+     *  fires, the page receives a cancel so it doesn't also act on
+     *  the same touch. Disabled while the URL editor or the wheel is
+     *  open (their touches are not the page's). */
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (popupField == null && wheelView == null && leftMenuView == null) {
+            val w = resources.displayMetrics.widthPixels.toFloat()
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    edgeCandidate = e.x < w * 0.03f
+                    edgeFired = false
+                    if (edgeCandidate) { edgeX0 = e.x; edgeY0 = e.y; edgeT0 = e.eventTime }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (edgeCandidate && !edgeFired) {
+                        val dx = e.x - edgeX0
+                        val dy = e.y - edgeY0
+                        val elapsed = e.eventTime - edgeT0
+                        if (dx >= w * 0.30f && kotlin.math.abs(dx) > 2 * kotlin.math.abs(dy) && elapsed < 500) {
+                            edgeFired = true
+                            edgeCandidate = false
+                            openLeftMenu()
+                            try {
+                                val cancel = MotionEvent.obtain(e.downTime, e.eventTime,
+                                    MotionEvent.ACTION_CANCEL, e.x, e.y, 0)
+                                super.dispatchTouchEvent(cancel)
+                                cancel.recycle()
+                            } catch (ex: Exception) { }
+                            return true
+                        }
+                        if (elapsed >= 500 || kotlin.math.abs(dy) > kotlin.math.abs(dx)) edgeCandidate = false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> edgeCandidate = false
+            }
+        }
+        return super.dispatchTouchEvent(e)
     }
 
     override fun onKeyDown(code: Int, e: KeyEvent?): Boolean {

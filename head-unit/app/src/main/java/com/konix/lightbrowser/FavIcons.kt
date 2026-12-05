@@ -48,6 +48,15 @@ object FavIcons {
         return null
     }
 
+    /** Cache a site's icon ahead of time (v1.8.36 visit-time
+     *  warming): a no-op when the icon is already cached or known to
+     *  be missing, so the grid finds icons ready-saved. */
+    fun warm(ctx: Context, host: String) {
+        if (mem.containsKey(host) || failed.contains(host)) return
+        if (cached(ctx, host) != null) return
+        fetch(ctx, host) { }
+    }
+
     /** Fetch in the background; the callback runs on the main thread
      *  with the icon, or null when the site has none we can use. */
     fun fetch(ctx: Context, host: String, onReady: (Bitmap?) -> Unit) {
