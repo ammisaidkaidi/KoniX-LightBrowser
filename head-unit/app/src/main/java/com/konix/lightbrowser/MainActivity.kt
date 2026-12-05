@@ -228,7 +228,17 @@ class MainActivity : Activity() {
         var bundle: android.os.Bundle? = null
         var view: WebView? = null
         var lastUsed: Long = 0L
+        var groupId: Long = 0L
     }
+
+    // Recursive tab groups (v1.8.42, Achour's spec): a group holds
+    // tabs and other groups to any depth. The root — the "Global
+    // Group", id 0 — is implicit and always exists.
+    private class KxGroup(val id: Long, var name: String, var parentId: Long)
+
+    private val tabGroups = ArrayList<KxGroup>()
+    private var nextGroupId = 1L
+    private var currentGroupId: Long = 0L
 
     private val tabs = ArrayList<KxTab>()
     private var activeTab: KxTab? = null
@@ -244,10 +254,18 @@ class MainActivity : Activity() {
             sb.append(t.id).append('\t')
                 .append(t.url.replace('\t', ' ').replace('\n', ' ')).append('\t')
                 .append(t.title.replace('\t', ' ').replace('\n', ' ')).append('\t')
-                .append(if (t.keepAlive) '1' else '0')
+                .append(if (t.keepAlive) '1' else '0').append('\t').append(t.groupId)
         }
         prefs.edit().putString("tabs_data", sb.toString())
             .putLong("tabs_active_id", activeTab?.id ?: -1L).apply()
+        val gb = StringBuilder()
+        for (g in tabGroups) {
+            if (gb.isNotEmpty()) gb.append('\n')
+            gb.append(g.id).append('\t')
+                .append(g.name.replace('\t', ' ').replace('\n', ' ')).append('\t')
+                .append(g.parentId)
+        }
+        prefs.edit().putString("tab_groups", gb.toString()).apply()
     }
 
     private fun loadTabsData() {
@@ -257,8 +275,23 @@ class MainActivity : Activity() {
             val parts = line.split('\t')
             if (parts.size < 4) continue
             val id = parts[0].toLongOrNull() ?: continue
-            tabs.add(KxTab(id, parts[1], parts[2], parts[3] == "1"))
+            val t = KxTab(id, parts[1], parts[2], parts[3] == "1")
+            if (parts.size >= 5) t.groupId = parts[4].toLongOrNull() ?: 0L
+            tabs.add(t)
             if (id >= nextTabId) nextTabId = id + 1
+        }
+    }
+
+    private fun loadGroups() {
+        tabGroups.clear()
+        val raw = prefs.getString("tab_groups", null) ?: return
+        for (line in raw.split('\n')) {
+            val parts = line.split('\t')
+            if (parts.size < 3) continue
+            val id = parts[0].toLongOrNull() ?: continue
+            if (id == 0L) continue
+            tabGroups.add(KxGroup(id, parts[1], parts[2].toLongOrNull() ?: 0L))
+            if (id >= nextGroupId) nextGroupId = id + 1
         }
     }
 
@@ -274,6 +307,7 @@ class MainActivity : Activity() {
      *  (activity state restore) and nothing is reloaded. */
     private fun initTabs(firstUrl: String?, restored: Boolean = false) {
         loadTabsData()
+        loadGroups()
         if (firstUrl != null) {
             val t = KxTab(nextTabId++, firstUrl, "")
             tabs.add(t)
@@ -380,6 +414,7 @@ class MainActivity : Activity() {
             return
         }
         val t = KxTab(nextTabId++, startPage(), "")
+        t.groupId = currentGroupId
         tabs.add(t)
         switchTab(t)
         saveTabs()
@@ -3325,94 +3360,300 @@ class MainActivity : Activity() {
     private fun closeLeftMenu() {
         leftMenuView?.let { rootLayout?.removeView(it) }
         leftMenuView = null
+        leftTabsGrid = null
+        leftTabsTitle = null
+        leftCloseGroupBtn = null
     }
 
     /** A panel sliding in from the left edge, carrying the main
      *  menu's groups (same items, same actions as the dialog menu).
      *  Tap the scrim or any item to close it. */
+    private var leftTabsGrid: GridLayout? = null
+    private var leftTabsTitle: TextView? = null
+    private var leftCloseGroupBtn: TextView? = null
+    private var leftPanelW: Int = 0
+
+    private fun groupOf(id: Long): KxGroup? = tabGroups.firstOrNull { it.id == id }
+    private fun groupName(id: Long): String =
+        if (id == 0L) "Global Group" else groupOf(id)?.name ?: "Global Group"
+    private fun groupParent(id: Long): Long =
+        if (id == 0L) 0L else groupOf(id)?.parentId ?: 0L
+    private fun childGroups(id: Long): List<KxGroup> =
+        tabGroups.filter { it.parentId == id }.sortedBy { it.id }
+    private fun childTabs(id: Long): List<KxTab> =
+        tabs.filter { it.groupId == id }.sortedBy { it.id }
+
+    /** The first tab created in a group, looking into subgroups in
+     *  creation order — its site icon becomes the group's icon. */
+    private fun firstTabOf(groupId: Long): KxTab? {
+        childTabs(groupId).firstOrNull()?.let { return it }
+        for (g in childGroups(groupId)) firstTabOf(g.id)?.let { return it }
+        return null
+    }
+
+    private fun promptGroupName(title: String, initial: String, onOk: (String) -> Unit) {
+        val field = EditText(this).apply {
+            hint = "Group name"
+            setText(initial)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            setBackgroundColor(Color.parseColor("#26262B"))
+            setPadding(kxPad(20), kxPad(14), kxPad(20), kxPad(14))
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(8))
+            addView(field)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("OK") { _, _ ->
+                val name = field.text?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty()) onOk(name)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Rebuilds the left panel's grid for the current group
+     *  (v1.8.42): groups first, then tabs, each in creation order. */
+    private fun renderLeftTabs() {
+        val grid = leftTabsGrid ?: return
+        grid.removeAllViews()
+        leftTabsTitle?.text = groupName(currentGroupId)
+        leftCloseGroupBtn?.let {
+            val atRoot = currentGroupId == 0L
+            it.alpha = if (atRoot) 0.35f else 1f
+            it.isEnabled = !atRoot
+        }
+        val palette = intArrayOf(
+            0xFF0A84FF.toInt(), 0xFF30D158.toInt(), 0xFFFF9F0A.toInt(), 0xFFBF5AF2.toInt(),
+            0xFFFF375F.toInt(), 0xFF64D2FF.toInt(), 0xFFFFD60A.toInt(), 0xFF32ADE6.toInt(),
+            0xFFAC8E68.toInt(), 0xFF66D4CF.toInt(), 0xFFFF6482.toInt(), 0xFF98989D.toInt())
+        val cellW = kxDp(160)
+        val discPx = kxDp(112)
+        grid.columnCount = ((leftPanelW - kxPad(16)) / cellW).coerceIn(2, 6)
+
+        fun cellBase(): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = GridLayout.LayoutParams().apply { width = cellW }
+            setPadding(kxPad(6), kxPad(10), kxPad(6), kxPad(10))
+        }
+        fun labelOf(cell: LinearLayout, txt: String, gold: Boolean) {
+            cell.addView(TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(cellW - kxPad(10), -2).apply { topMargin = kxPad(6) }
+                gravity = Gravity.CENTER
+                text = txt
+                textSize = 12f
+                setTextColor(if (gold) Color.parseColor("#C9A35F") else Color.parseColor("#C7C7CC"))
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+        }
+        // Icon disc: the site's favicon over a letter disc — the
+        // letter hides when the icon exists (the v1.8.36 grid rule).
+        // Groups get a rounded-square disc, tabs a round one.
+        fun discWithIcon(host: String?, letter: String, color: Int, square: Boolean): FrameLayout {
+            val disc = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(discPx, discPx)
+            }
+            val letterTv = TextView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(-1, -1)
+                gravity = Gravity.CENTER
+                text = letter
+                textSize = 30f; setTextColor(Color.WHITE)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                background = GradientDrawable().apply {
+                    if (square) { shape = GradientDrawable.RECTANGLE; cornerRadius = kxDp(22).toFloat() }
+                    else shape = GradientDrawable.OVAL
+                    setColor(color)
+                }
+            }
+            disc.addView(letterTv)
+            if (!host.isNullOrBlank()) {
+                fun showFav(bmp: android.graphics.Bitmap) {
+                    if (!disc.isAttachedToWindow) return
+                    letterTv.visibility = View.GONE
+                    disc.addView(ImageView(this).apply {
+                        layoutParams = FrameLayout.LayoutParams(-1, -1)
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    })
+                }
+                val have = FavIcons.cached(this, host)
+                if (have != null) showFav(have)
+                else FavIcons.fetch(this, host) { bmp -> if (bmp != null) showFav(bmp) }
+            }
+            return disc
+        }
+
+        for (g in childGroups(currentGroupId)) {
+            val cell = cellBase()
+            val first = firstTabOf(g.id)
+            val fhost = first?.let { try { android.net.Uri.parse(it.url).host?.lowercase() } catch (e: Exception) { null } }
+            cell.addView(discWithIcon(fhost, g.name.firstOrNull()?.uppercase() ?: "?",
+                palette[kotlin.math.abs(g.name.hashCode()) % palette.size], square = true))
+            val count = childTabs(g.id).size + childGroups(g.id).size
+            labelOf(cell, g.name + if (count > 0) " ($count)" else "", gold = false)
+            cell.setOnClickListener { currentGroupId = g.id; renderLeftTabs() }
+            cell.setOnLongClickListener {
+                val opts = arrayOf("Rename group", "Delete group (contents move to the parent)")
+                AlertDialog.Builder(this).setTitle(g.name).setItems(opts) { _, which ->
+                    if (which == 0) {
+                        promptGroupName("Rename group", g.name) { newName ->
+                            g.name = newName; saveTabs(); renderLeftTabs()
+                        }
+                    } else {
+                        for (t in tabs) if (t.groupId == g.id) t.groupId = g.parentId
+                        for (sub in tabGroups) if (sub.parentId == g.id) sub.parentId = g.parentId
+                        tabGroups.remove(g)
+                        saveTabs(); renderLeftTabs()
+                        Toast.makeText(this, "Group deleted — its contents moved up", Toast.LENGTH_SHORT).show()
+                    }
+                }.show()
+                true
+            }
+            grid.addView(cell)
+        }
+        for (t in childTabs(currentGroupId)) {
+            val cell = cellBase()
+            val host = try { android.net.Uri.parse(t.url).host?.lowercase() } catch (e: Exception) { null }
+            val name = domainLabel(host ?: "")
+            val disc = discWithIcon(host, name.removePrefix("www.").firstOrNull()?.uppercase() ?: "?",
+                palette[kotlin.math.abs((host ?: t.url).hashCode()) % palette.size], square = false)
+            if (t == activeTab) {
+                disc.addView(View(this).apply {
+                    layoutParams = FrameLayout.LayoutParams(-1, -1)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        setStroke(kxDp(4).coerceAtLeast(3), Color.parseColor("#C9A35F"))
+                    }
+                })
+            }
+            cell.addView(disc)
+            val label = (t.title.takeIf { it.isNotBlank() } ?: name) + if (t.keepAlive) " (live)" else ""
+            labelOf(cell, label, gold = t == activeTab)
+            cell.setOnClickListener { closeLeftMenu(); switchTab(t) }
+            cell.setOnLongClickListener {
+                val opts = arrayOf("Close tab",
+                    if (t.keepAlive) "Keep alive: ON (tap to turn off)" else "Keep alive: OFF (tap to turn on)",
+                    "Move to group...")
+                AlertDialog.Builder(this).setTitle(label).setItems(opts) { _, which ->
+                    when (which) {
+                        0 -> { closeLeftMenu(); closeTab(t) }
+                        1 -> { toggleKeepAlive(t); renderLeftTabs() }
+                        else -> showMoveToGroup(t)
+                    }
+                }.show()
+                true
+            }
+            grid.addView(cell)
+        }
+        if (childGroups(currentGroupId).isEmpty() && childTabs(currentGroupId).isEmpty()) {
+            val cell = cellBase()
+            grid.addView(cell)
+            labelOf(cell, "Empty group — use Add tab or Create group above", gold = false)
+        }
+    }
+
+    /** Group picker for moving a tab: every group, shown by path. */
+    private fun showMoveToGroup(t: KxTab) {
+        val all = ArrayList<Pair<Long, String>>()
+        fun walk(gid: Long, prefix: String) {
+            val label = if (gid == 0L) "Global Group" else prefix + groupName(gid)
+            all.add(gid to label)
+            for (sub in childGroups(gid)) walk(sub.id, label + " / ")
+        }
+        walk(0L, "")
+        val names = all.map { it.second }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Move tab to...").setItems(names) { _, which ->
+            val dest = all[which].first
+            if (dest != t.groupId) {
+                t.groupId = dest
+                saveTabs()
+                Toast.makeText(this, "Moved to ${all[which].second}", Toast.LENGTH_SHORT).show()
+            }
+            renderLeftTabs()
+        }.show()
+    }
+
+    /** The left panel (v1.8.42): TABS ONLY — a fixed top bar (group
+     *  name + Add tab / Create group / Close group) over the tabs
+     *  grid. Opened by the left-edge swipe. */
     private fun openLeftMenu() {
         if (leftMenuView != null) return
         closeWheel()
         val frame = rootLayout ?: return
+        currentGroupId = activeTab?.groupId ?: 0L
         val overlay = FrameLayout(this).apply {
             setBackgroundColor(0x99000000.toInt())
             layoutParams = FrameLayout.LayoutParams(-1, -1)
         }
         val panelW = kotlin.math.min(
             (resources.displayMetrics.widthPixels * 0.78).toInt(), kxDp(620))
+        leftPanelW = panelW
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#141416"))
             layoutParams = FrameLayout.LayoutParams(panelW, -1, Gravity.LEFT)
-            setPadding(kxPad(8), kxPad(16), kxPad(8), kxPad(16))
+            setPadding(kxPad(8), kxPad(12), kxPad(8), kxPad(12))
         }
-        panel.addView(TextView(this).apply {
-            text = "Menu"; textSize = 19f; setTextColor(Color.WHITE)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(kxPad(20), kxPad(4), kxPad(20), kxPad(12))
-        })
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // Tabs (v1.8.41): the tab switcher lives in the left menu.
-        col.addView(TextView(this).apply {
-            text = "Tabs — mode ${if (modeC()) "C (live)" else "B (light)"}"
-            textSize = 15f; setTextColor(Color.parseColor("#C9A35F"))
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(kxPad(20), kxPad(6), kxPad(20), kxPad(8))
-        })
-        col.addView(TextView(this).apply {
-            text = "+ New tab"; textSize = 17f
-            setTextColor(Color.parseColor("#EDEDF2"))
-            setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
-            setOnClickListener { closeLeftMenu(); newTab() }
-        })
-        for (t in ArrayList(tabs)) {
-            val host = try { android.net.Uri.parse(t.url).host ?: "" } catch (e: Exception) { "" }
-            val label = t.title.takeIf { it.isNotBlank() } ?: domainLabel(host)
-            col.addView(TextView(this).apply {
-                text = label + (if (t.keepAlive) "  (live)" else "") + (if (t == activeTab) "  — current" else "")
-                textSize = 17f
-                setTextColor(if (t == activeTab) Color.parseColor("#C9A35F") else Color.parseColor("#EDEDF2"))
-                setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
-                setOnClickListener { closeLeftMenu(); switchTab(t) }
-                setOnLongClickListener {
-                    val opts = arrayOf("Close tab",
-                        if (t.keepAlive) "Keep alive: ON (tap to turn off)" else "Keep alive: OFF (tap to turn on)")
-                    AlertDialog.Builder(this@MainActivity).setTitle(label).setItems(opts) { _, which ->
-                        closeLeftMenu()
-                        if (which == 0) closeTab(t) else toggleKeepAlive(t)
-                    }.show()
-                    true
-                }
-            })
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(kxPad(6), kxPad(2), kxPad(6), kxPad(8))
         }
-        col.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#3A3A3E"))
-            layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply {
-                topMargin = kxPad(8); bottomMargin = kxPad(8)
+        val title = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            textSize = 18f; setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        leftTabsTitle = title
+        topBar.addView(title)
+        fun barBtn(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label; textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(kxPad(14), kxPad(10), kxPad(14), kxPad(10))
+            background = GradientDrawable().apply {
+                cornerRadius = kxDp(10).toFloat()
+                setColor(Color.parseColor("#26262B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = kxPad(8) }
+            setOnClickListener { onClick() }
+        }
+        topBar.addView(barBtn("Add tab") {
+            closeLeftMenu(); newTab()
+        })
+        topBar.addView(barBtn("Create group") {
+            promptGroupName("Create group", "") { name ->
+                tabGroups.add(KxGroup(nextGroupId++, name, currentGroupId))
+                saveTabs(); renderLeftTabs()
             }
         })
-        menuGroups().forEachIndexed { gi, group ->
-            if (gi > 0) col.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#3A3A3E"))
-                layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply {
-                    topMargin = kxPad(8); bottomMargin = kxPad(8)
-                }
-            })
-            for ((label, action) in group) {
-                col.addView(TextView(this).apply {
-                    text = label; textSize = 17f
-                    setTextColor(Color.parseColor("#EDEDF2"))
-                    setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
-                    setOnClickListener { closeLeftMenu(); action() }
-                })
-            }
+        val closeBtn = barBtn("Close group") {
+            currentGroupId = groupParent(currentGroupId)
+            renderLeftTabs()
         }
-        panel.addView(ScrollView(this).apply { addView(col) })
+        leftCloseGroupBtn = closeBtn
+        topBar.addView(closeBtn)
+        panel.addView(topBar)
+        val grid = GridLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+        leftTabsGrid = grid
+        panel.addView(ScrollView(this).apply { addView(grid) })
         overlay.addView(panel)
         overlay.setOnClickListener { closeLeftMenu() }
         panel.setOnClickListener { /* taps on the panel must not dismiss */ }
         frame.addView(overlay)
         leftMenuView = overlay
+        renderLeftTabs()
         panel.translationX = -panelW.toFloat()
         panel.animate().translationX(0f).setDuration(220)
             .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
