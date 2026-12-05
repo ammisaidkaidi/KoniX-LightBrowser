@@ -20,11 +20,11 @@ import java.util.UUID
 import kotlin.concurrent.thread
 
 /**
- * "Send me to nearby devices" (v1.8.46, Achour's spec): when the
- * setting is ON, the app checks on launch and every 5 minutes for
- * nearby Bluetooth devices. A device whose address was NEVER seen
- * before gets sent the app's own APK — once, ever; the address is
- * marked seen before the attempt, so failures are not retried.
+ * Manual APK sending (v1.8.47, Achour's change of mind): the
+ * automatic "send to every new device" of v1.8.46 is REMOVED.
+ * Now the user opens the Bluetooth device list (paired and not
+ * paired), chooses a device himself, and only then is the app's
+ * own APK pushed to it.
  *
  * Transport is the standard OBEX Object Push profile (the service
  * every Android phone offers) with a hand-rolled OBEX client over
@@ -33,13 +33,11 @@ import kotlin.concurrent.thread
  * still shows its system "accept file" prompt — Android gives no
  * way around that; a decline simply fails the push.
  *
- * On-demand only: nothing runs unless the setting is ON.
+ * On-demand only: nothing here runs in the background.
  */
 object ApkSharer {
 
     private val OPP_UUID = UUID.fromString("00001105-0000-1000-8000-00805F9B34FB")
-    private const val PREF_ON = "share_apk_nearby"
-    private const val PREF_SEEN = "apk_share_seen"
 
     @Volatile private var busy = false
 
@@ -53,73 +51,26 @@ object ApkSharer {
         }
     }
 
-    /** One check: paired devices first, then a discovery pass.
-     *  No-op unless the setting is ON and Bluetooth is usable. */
-    fun maybeShare(act: Activity, prefs: SharedPreferences) {
-        if (busy) return
-        if (!prefs.getBoolean(PREF_ON, false)) return
-        val adapter = try {
-            (act.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-        } catch (e: Exception) { null } ?: return
-        if (!adapter.isEnabled) return
+    fun adapter(act: Activity): BluetoothAdapter? = try {
+        (act.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    } catch (e: Exception) { null }
+
+    fun paired(act: Activity): List<BluetoothDevice> = try {
+        adapter(act)?.bondedDevices?.toList() ?: emptyList()
+    } catch (e: Exception) { emptyList() }
+
+    /** Sends the APK to [device] on a background thread; [done]
+     *  runs on the main thread with the result. One send at a time. */
+    fun send(act: Activity, device: BluetoothDevice, done: (Boolean) -> Unit) {
+        if (busy) { done(false); return }
         busy = true
-        val appCtx = act.applicationContext
+        val ctx = act.applicationContext
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
         thread(name = "ApkSharer") {
-            try { runCheck(appCtx, prefs, adapter) } catch (e: Exception) { }
+            var ok = false
+            try { ok = pushApk(ctx, device) } catch (e: Exception) { }
             busy = false
-        }
-    }
-
-    private fun runCheck(ctx: Context, prefs: SharedPreferences, adapter: BluetoothAdapter) {
-        val seen = (prefs.getStringSet(PREF_SEEN, emptySet()) ?: emptySet()).toHashSet()
-        val targets = ArrayList<BluetoothDevice>()
-        fun consider(d: BluetoothDevice?) {
-            if (d == null) return
-            val addr = try { d.address } catch (e: Exception) { null } ?: return
-            if (addr !in seen && targets.none { it.address == addr }) targets.add(d)
-        }
-        // Paired devices (they may not be discoverable right now).
-        try { adapter.bondedDevices?.forEach { consider(it) } } catch (e: Exception) { }
-        // Unpaired devices: a discovery pass (~12 s).
-        if (hasDiscoveryPerm(ctx)) {
-            val found = ArrayList<BluetoothDevice>()
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(c: Context?, intent: Intent?) {
-                    if (intent?.action == BluetoothDevice.ACTION_FOUND) {
-                        val d = if (Build.VERSION.SDK_INT >= 33)
-                            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                        else @Suppress("DEPRECATION") intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                        synchronized(found) { if (d != null) found.add(d) }
-                    }
-                }
-            }
-            try {
-                val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
-                if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                else ctx.registerReceiver(receiver, filter)
-                if (adapter.startDiscovery()) {
-                    Thread.sleep(13_000)
-                }
-            } catch (e: Exception) { } finally {
-                try { adapter.cancelDiscovery() } catch (e: Exception) { }
-                try { ctx.unregisterReceiver(receiver) } catch (e: Exception) { }
-            }
-            synchronized(found) { found.forEach { consider(it) } }
-        }
-        // One attempt per new device, ever: mark seen BEFORE sending.
-        for (d in targets) {
-            seen.add(d.address)
-            prefs.edit().putStringSet(PREF_SEEN, seen).apply()
-            try { pushApk(ctx, d) } catch (e: Exception) { }
-        }
-    }
-
-    private fun hasDiscoveryPerm(ctx: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= 31) {
-            ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            main.post { done(ok) }
         }
     }
 

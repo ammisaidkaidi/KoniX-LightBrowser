@@ -1830,27 +1830,92 @@ class MainActivity : Activity() {
      *  is a custom view. Tapping an item closes the dialog, then runs it. */
     private fun showGroupedMenu(title: String, groups: List<List<Pair<String, () -> Unit>>>) {
         val dlg = AlertDialog.Builder(this).create()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#141416"))
+        }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#141416"))
             setPadding(kxPad(8), kxPad(8), kxPad(8), kxPad(8))
         }
-        groups.forEachIndexed { gi, group ->
-            if (gi > 0) col.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#3A3A3E"))
-                layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply { topMargin = kxPad(8); bottomMargin = kxPad(8) }
-            })
-            for ((label, action) in group) {
-                col.addView(TextView(this).apply {
-                    text = label; textSize = 17f
-                    setTextColor(Color.parseColor("#EDEDF2"))
-                    setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
-                    setOnClickListener { dlg.dismiss(); action() }
+        fun renderGroups(gs: List<List<Pair<String, () -> Unit>>>) {
+            col.removeAllViews()
+            gs.forEachIndexed { gi, group ->
+                if (gi > 0) col.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor("#3A3A3E"))
+                    layoutParams = LinearLayout.LayoutParams(-1, kxDp(2)).apply { topMargin = kxPad(8); bottomMargin = kxPad(8) }
                 })
+                for ((label, action) in group) {
+                    col.addView(TextView(this).apply {
+                        text = label; textSize = 17f
+                        setTextColor(Color.parseColor("#EDEDF2"))
+                        setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
+                        setOnClickListener { dlg.dismiss(); action() }
+                    })
+                }
             }
         }
+        // Menu search (v1.8.48, Achour): one search box at the top
+        // that searches this menu AND the sub-menus (the main Menu
+        // and Tools & settings). Tapping a result runs it directly.
+        val searchIndex = lazy {
+            val out = ArrayList<Triple<String, String, () -> Unit>>()
+            for (g in menuGroups()) for ((label, action) in g) out.add(Triple(label, "Menu", action))
+            for (g in toolsGroups()) for ((label, action) in g) out.add(Triple(label, "Tools & settings", action))
+            out
+        }
+        fun renderResults(q: String) {
+            col.removeAllViews()
+            val needle = q.lowercase()
+            val hits = searchIndex.value.filter { it.first.lowercase().contains(needle) }
+            if (hits.isEmpty()) {
+                col.addView(TextView(this).apply {
+                    text = "No menu item matches \"$q\""
+                    textSize = 15f; setTextColor(Color.parseColor("#8E8E93"))
+                    setPadding(kxPad(20), kxPad(16), kxPad(20), kxPad(16))
+                })
+            }
+            for ((label, parent, action) in hits) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(kxPad(20), kxPad(12), kxPad(20), kxPad(12))
+                }
+                row.addView(TextView(this).apply {
+                    text = label; textSize = 17f; setTextColor(Color.parseColor("#EDEDF2"))
+                })
+                row.addView(TextView(this).apply {
+                    text = "in $parent"; textSize = 12f; setTextColor(Color.parseColor("#8E8E93"))
+                })
+                row.setOnClickListener { dlg.dismiss(); action() }
+                col.addView(row)
+            }
+        }
+        val search = EditText(this).apply {
+            hint = "Search menu and Tools & settings..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            setBackgroundColor(Color.parseColor("#26262B"))
+            setPadding(kxPad(20), kxPad(14), kxPad(20), kxPad(14))
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = kxPad(16); rightMargin = kxPad(16)
+                topMargin = kxPad(12); bottomMargin = kxPad(4)
+            }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { }
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { }
+                override fun afterTextChanged(e: android.text.Editable?) {
+                    val q = e?.toString()?.trim().orEmpty()
+                    if (q.isEmpty()) renderGroups(groups) else renderResults(q)
+                }
+            })
+        }
+        root.addView(search)
+        root.addView(ScrollView(this).apply { addView(col) })
+        renderGroups(groups)
         dlg.setTitle(title)
-        dlg.setView(ScrollView(this).apply { addView(col) })
+        dlg.setView(root)
         dlg.setButton(AlertDialog.BUTTON_NEGATIVE, "Close") { _, _ -> }
         dlg.show()
     }
@@ -2835,8 +2900,8 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun showTools() {
-        showGroupedMenu("Tools & settings", listOf(
+    private fun toolsGroups(): List<List<Pair<String, () -> Unit>>> {
+        return listOf(
             listOf(
                 "Save page as PDF" to { PdfModule.print(this, web) },
                 "Screenshot" to { ScreenshotModule.capture(this, web) }
@@ -2896,26 +2961,7 @@ class MainActivity : Activity() {
                     showTools()
                 },
                 "Cookie backups..." to { showCookieBackups() },
-                "Send me to nearby devices: ${onOff("share_apk_nearby")}" to {
-                    val on = !prefs.getBoolean("share_apk_nearby", false)
-                    prefs.edit().putBoolean("share_apk_nearby", on).apply()
-                    if (on) {
-                        if (!ApkSharer.hasPerms(this)) {
-                            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                                requestPermissions(arrayOf(
-                                    android.Manifest.permission.BLUETOOTH_SCAN,
-                                    android.Manifest.permission.BLUETOOTH_CONNECT), 4260)
-                            } else {
-                                requestPermissions(arrayOf(
-                                    android.Manifest.permission.ACCESS_FINE_LOCATION), 4260)
-                            }
-                            Toast.makeText(this, "Allow the Bluetooth permission, then the checks can run", Toast.LENGTH_LONG).show()
-                        }
-                        ApkSharer.maybeShare(this, prefs)
-                        Toast.makeText(this, "Nearby sharing ON — a NEW device gets the KoniX LightBrowser APK (it must accept the file on its side)", Toast.LENGTH_LONG).show()
-                    }
-                    showTools()
-                },
+                "Send APK to a device..." to { showApkDevicePicker() },
                 "Private mode: ${onOff("private_mode")}" to { togglePrivate(); showTools() },
                 "Auto-hide bars: ${if (prefs.getBoolean("autohide", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("autohide", true)
@@ -2975,7 +3021,11 @@ class MainActivity : Activity() {
                 "Export backup" to { exportBackup() },
                 "Import backup" to { importBackupPicker() }
             )
-        ))
+        )
+    }
+
+    private fun showTools() {
+        showGroupedMenu("Tools & settings", toolsGroups())
     }
 
     // ---------- interface size simulator (v1.8.19) ----------
@@ -3666,6 +3716,133 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** Manual APK send (v1.8.47): the Bluetooth device list —
+     *  paired devices first, then a live search for the rest.
+     *  Tapping a device sends it the app's own APK (OBEX push). */
+    private fun showApkDevicePicker() {
+        val adapter = ApkSharer.adapter(this)
+        if (adapter == null) {
+            Toast.makeText(this, "Bluetooth is not available on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!adapter.isEnabled) {
+            Toast.makeText(this, "Turn Bluetooth on first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!ApkSharer.hasPerms(this)) {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                requestPermissions(arrayOf(
+                    android.Manifest.permission.BLUETOOTH_SCAN,
+                    android.Manifest.permission.BLUETOOTH_CONNECT), 4260)
+            } else {
+                requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION), 4260)
+            }
+            Toast.makeText(this, "Allow the Bluetooth permission, then try again", Toast.LENGTH_LONG).show()
+            return
+        }
+        var dlg: AlertDialog? = null
+        var receiver: android.content.BroadcastReceiver? = null
+        val shown = HashSet<String>()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0B0D"))
+            setPadding(kxPad(16), kxPad(12), kxPad(16), kxPad(12))
+        }
+        val status = TextView(this).apply {
+            textSize = 14f; setTextColor(Color.parseColor("#8E8E93"))
+            setPadding(kxPad(12), kxPad(6), kxPad(12), kxPad(6))
+        }
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun stopDiscovery() {
+            try { adapter.cancelDiscovery() } catch (e: Exception) { }
+            receiver?.let { try { unregisterReceiver(it) } catch (e: Exception) { } }
+            receiver = null
+        }
+        fun pick(d: android.bluetooth.BluetoothDevice) {
+            stopDiscovery()
+            dlg?.dismiss()
+            val name = (try { d.name } catch (e: Exception) { null }) ?: d.address
+            val prog = AlertDialog.Builder(this)
+                .setTitle("Sending APK")
+                .setMessage("Sending KoniX_LightBrowser.apk to $name...")
+                .setCancelable(false)
+                .show()
+            ApkSharer.send(this, d) { ok ->
+                try { prog.dismiss() } catch (e: Exception) { }
+                Toast.makeText(this,
+                    if (ok) "APK sent to $name"
+                    else "Could not send to $name — it may have declined, be out of range, or not support file receiving",
+                    Toast.LENGTH_LONG).show()
+            }
+        }
+        fun addRow(d: android.bluetooth.BluetoothDevice) {
+            val addr = try { d.address } catch (e: Exception) { null } ?: return
+            if (!shown.add(addr)) return
+            val paired = try { d.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED } catch (e: Exception) { false }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(kxPad(12), kxPad(12), kxPad(12), kxPad(12))
+            }
+            row.addView(TextView(this).apply {
+                text = (try { d.name } catch (e: Exception) { null })?.takeIf { it.isNotBlank() } ?: addr
+                textSize = 17f; setTextColor(Color.WHITE)
+            })
+            row.addView(TextView(this).apply {
+                text = addr + if (paired) " · Paired" else ""
+                textSize = 13f; setTextColor(Color.parseColor("#8E8E93"))
+            })
+            row.setOnClickListener { pick(d) }
+            rows.addView(row)
+        }
+        for (d in ApkSharer.paired(this)) addRow(d)
+        status.text = if (shown.isEmpty()) "No paired devices — search to find devices"
+            else "Tap a device to send it the APK"
+        col.addView(status)
+        col.addView(TextView(this).apply {
+            text = "Search for other devices"; textSize = 17f; setTextColor(Color.parseColor("#0A84FF"))
+            setPadding(kxPad(12), kxPad(14), kxPad(12), kxPad(14))
+            setOnClickListener {
+                if (receiver != null) return@setOnClickListener
+                receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(c: android.content.Context?, intent: android.content.Intent?) {
+                        when (intent?.action) {
+                            android.bluetooth.BluetoothDevice.ACTION_FOUND -> {
+                                val d = if (android.os.Build.VERSION.SDK_INT >= 33)
+                                    intent.getParcelableExtra(android.bluetooth.BluetoothDevice.EXTRA_DEVICE, android.bluetooth.BluetoothDevice::class.java)
+                                else @Suppress("DEPRECATION") intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)
+                                if (d != null) addRow(d)
+                            }
+                            android.bluetooth.BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                                status.text = "Search finished — tap a device to send it the APK"
+                            }
+                        }
+                    }
+                }
+                val filter = android.content.IntentFilter().apply {
+                    addAction(android.bluetooth.BluetoothDevice.ACTION_FOUND)
+                    addAction(android.bluetooth.BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+                }
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 33)
+                        registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+                    else registerReceiver(receiver, filter)
+                    if (adapter.startDiscovery()) status.text = "Searching..."
+                    else { status.text = "Search could not start"; stopDiscovery() }
+                } catch (e: Exception) {
+                    status.text = "Search is not available"
+                    stopDiscovery()
+                }
+            }
+        })
+        col.addView(rows)
+        dlg = AlertDialog.Builder(this)
+            .setTitle("Send APK to...")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setNegativeButton("Close", null)
+            .show()
+        dlg.setOnDismissListener { stopDiscovery() }
+    }
+
     /** Rebuilds the left panel's grid for the current group
      *  (v1.8.42): groups first, then tabs, each in creation order. */
     private fun renderLeftTabs() {
@@ -4010,24 +4187,9 @@ class MainActivity : Activity() {
             if (bridgeRegistered) bridge.fireEvent("pause", null)
         }
     }
-    // "Send me to nearby devices" (v1.8.46): a check at launch
-    // (via onResume) and every 5 minutes while the app runs.
-    private val shareHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val shareLoop = object : Runnable {
-        override fun run() {
-            try { ApkSharer.maybeShare(this@MainActivity, prefs) } catch (e: Exception) { }
-            shareHandler.postDelayed(this, 5 * 60 * 1000L)
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        try {
-            ApkSharer.maybeShare(this, prefs)
-            shareHandler.removeCallbacks(shareLoop)
-            shareHandler.postDelayed(shareLoop, 5 * 60 * 1000L)
-        } catch (e: Exception) { }
         // v1.8.21: the Bluetooth receiver lives in BtListenService
         // (auto-start, listens with the browser closed). Here we only
         // register as its dialog host, make sure it is running, and
@@ -4058,7 +4220,6 @@ class MainActivity : Activity() {
         }
     }
     override fun onDestroy() {
-        try { shareHandler.removeCallbacks(shareLoop) } catch (e: Exception) { }
         try { checkpointTabStates() } catch (e: Exception) { }
         applyAutoClearSites()
         if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").remove("visits_last_url").apply()
