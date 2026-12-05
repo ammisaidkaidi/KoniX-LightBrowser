@@ -18,7 +18,7 @@ import android.graphics.drawable.BitmapDrawable
  * and scaled to ~84% of the canvas so they sit smaller and cleaner.
  */
 object Icons {
-    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE }
+    enum class Kind { BACK, FWD, RELOAD, DOWN, MENU, HOME, MAPS, MUSIC, VIDEO, RADIO, ARROW, PLUS, MIC, BOOKMARK, HISTORY, CODE, COPY, PASTE, ERASE, CLOSE }
 
     fun get(ctx: Context, kind: Kind, dp: Int = 24, raw: Boolean = false): BitmapDrawable {
         val density = ctx.resources.displayMetrics.density
@@ -98,6 +98,30 @@ object Icons {
             Kind.VIDEO -> {
                 c.drawRoundRect(RectF(0.17f * S, 0.29f * S, 0.83f * S, 0.71f * S), 0.08f * S, 0.08f * S, stroke)
                 tri(0.43f, 0.40f, 0.43f, 0.60f, 0.65f, 0.50f)
+            }
+            Kind.COPY -> {
+                // two overlapping sheets
+                c.drawRoundRect(RectF(0.36f * S, 0.20f * S, 0.78f * S, 0.62f * S), 0.07f * S, 0.07f * S, stroke)
+                c.drawRoundRect(RectF(0.22f * S, 0.38f * S, 0.64f * S, 0.80f * S), 0.07f * S, 0.07f * S, stroke)
+            }
+            Kind.PASTE -> {
+                // clipboard with clip tab and two text lines
+                c.drawRoundRect(RectF(0.26f * S, 0.24f * S, 0.74f * S, 0.82f * S), 0.06f * S, 0.06f * S, stroke)
+                c.drawRoundRect(RectF(0.40f * S, 0.14f * S, 0.60f * S, 0.30f * S), 0.05f * S, 0.05f * S, fill)
+                line(0.37f, 0.48f, 0.63f, 0.48f)
+                line(0.37f, 0.63f, 0.58f, 0.63f)
+            }
+            Kind.ERASE -> {
+                // backspace outline: pointed left end, X inside
+                val bp = Path()
+                bp.moveTo(0.32f * S, 0.27f * S); bp.lineTo(0.80f * S, 0.27f * S)
+                bp.lineTo(0.80f * S, 0.73f * S); bp.lineTo(0.32f * S, 0.73f * S)
+                bp.lineTo(0.18f * S, 0.50f * S); bp.close()
+                c.drawPath(bp, stroke)
+                line(0.50f, 0.40f, 0.66f, 0.60f); line(0.66f, 0.40f, 0.50f, 0.60f)
+            }
+            Kind.CLOSE -> {
+                line(0.30f, 0.30f, 0.70f, 0.70f); line(0.70f, 0.30f, 0.30f, 0.70f)
             }
             Kind.BOOKMARK -> {
                 // ribbon bookmark: outline with the notch at the bottom

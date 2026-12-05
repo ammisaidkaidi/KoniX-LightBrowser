@@ -211,7 +211,8 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, kxDp(64), 1f).apply { marginStart = kxPad(6); marginEnd = kxPad(6) }
             textSize = 17f; isSingleLine = true
             background = GradientDrawable().apply { setColor(Color.parseColor("#26262B")); cornerRadius = 100f }
-            setPadding(kxPad(28), 0, kxPad(28), 0)
+            // v1.8.33 (Achour): 4dp bottom padding in the URL pill.
+            setPadding(kxPad(28), 0, kxPad(28), kxPad(4))
             gravity = Gravity.CENTER_VERTICAL
             setTextColor(Color.parseColor("#8E8E93"))
             text = "Search or address..."
@@ -944,7 +945,49 @@ class MainActivity : Activity() {
         list.add(0, (title?.takeIf { it.isNotBlank() } ?: url) to url)
         while (list.size > 100) list.removeAt(list.size - 1)
         saveEntries("history", list)
+        countVisit(url, title)
     }
+
+    // ---------- most-visited sites (v1.8.32, for the URL editor grid) ----------
+
+    private data class Visit(val host: String, val count: Int, val title: String, val url: String)
+
+    private fun loadVisits(): MutableList<Visit> {
+        val raw = prefs.getString("visits", "") ?: ""
+        val out = mutableListOf<Visit>()
+        for (line in raw.split("\n")) {
+            if (line.isBlank()) continue
+            val parts = line.split("\t")
+            if (parts.size < 4) continue
+            out.add(Visit(parts[0], parts[1].toIntOrNull() ?: 1,
+                parts[2].replace(' ', ' '), parts.subList(3, parts.size).joinToString("\t")))
+        }
+        return out
+    }
+
+    private fun saveVisits(list: List<Visit>) {
+        prefs.edit().putString("visits",
+            list.joinToString("\n") { "${it.host}\t${it.count}\t${it.title.replace('\t', ' ')}\t${it.url}" }).apply()
+    }
+
+    /** One count per recorded page visit, per site (host). The list
+     *  stays in recency order; the grid's stable sort by count then
+     *  breaks ties toward the most recently visited. Capped at 60
+     *  sites. Counts accumulate from v1.8.32 onward. */
+    private fun countVisit(url: String, title: String?) {
+        val host = try { android.net.Uri.parse(url).host?.lowercase() } catch (e: Exception) { null } ?: return
+        val list = loadVisits()
+        val old = list.firstOrNull { it.host == host }
+        list.removeAll { it.host == host }
+        list.add(0, Visit(host, (old?.count ?: 0) + 1,
+            title?.takeIf { it.isNotBlank() } ?: old?.title ?: host, url))
+        while (list.size > 60) list.removeAt(list.size - 1)
+        saveVisits(list)
+    }
+
+    /** Top sites by visit count, most visited first. */
+    private fun mostVisited(): List<Visit> =
+        loadVisits().sortedByDescending { it.count }.take(12)
 
     private fun showBookmarks() {
         val list = loadEntries("bookmarks")
@@ -977,7 +1020,7 @@ class MainActivity : Activity() {
                 .setTitle("History — total cache ${fmtSize(totalCacheBytes())}")
                 .setItems(labels.toTypedArray()) { _, which -> web.loadUrl(list[which].second) }
                 .setNeutralButton("Clear all") { _, _ ->
-                    prefs.edit().remove("history").apply()
+                    prefs.edit().remove("history").remove("visits").apply()
                     Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Close", null)
@@ -2723,7 +2766,8 @@ class MainActivity : Activity() {
      *  pure-black screen, one floating dark pill — a "+" (clear, for a new
      *  address) at the left inside it, the editable full URL, a microphone
      *  (voice input) and the blue circular Go button at the right inside it —
-     *  with bare Copy/Paste/Close actions underneath. Built as an in-activity
+     *  with round icon actions (Copy/Paste/Clear/Close) and the
+     *  most-visited sites grid underneath. Built as an in-activity
      *  overlay view, not a PopupWindow, so vendor window themes can't restyle
      *  it and the keyboard behaves like the main screen's. */
     private fun showUrlOverlay() {
@@ -2820,12 +2864,21 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(26) }
         }
-        fun actionBtn(label: String, action: () -> Unit) = TextView(this).apply {
-            text = label; textSize = 17f; setTextColor(Color.parseColor("#E5E5EA"))
-            setPadding(kxPad(36), kxPad(14), kxPad(36), kxPad(14))
+        // v1.8.32 (Achour): the four actions are round icon-only
+        // buttons now; the words survive as content descriptions.
+        fun roundBtn(kind: Icons.Kind, desc: String, action: () -> Unit) = ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(kxDp(72), kxDp(72)).apply {
+                marginStart = kxPad(12); marginEnd = kxPad(12)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL; setColor(Color.parseColor("#26262B"))
+            }
+            setImageDrawable(Icons.get(this@MainActivity, kind, 30))
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = desc
             setOnClickListener { action() }
         }
-        actions.addView(actionBtn("Copy") {
+        actions.addView(roundBtn(Icons.Kind.COPY, "Copy") {
             val u = field.text.toString()
             if (u.isNotEmpty()) {
                 (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
@@ -2833,15 +2886,59 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "URL copied", Toast.LENGTH_SHORT).show()
             }
         })
-        actions.addView(actionBtn("Paste") {
+        actions.addView(roundBtn(Icons.Kind.PASTE, "Paste") {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             val clip = try { cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() } catch (e: Exception) { null }
             if (!clip.isNullOrBlank()) { field.setText(clip); field.setSelection(field.text.length) }
             else Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
         })
-        actions.addView(actionBtn("Clear") { field.setText(""); field.requestFocus() })
-        actions.addView(actionBtn("Close") { dismiss() })
+        actions.addView(roundBtn(Icons.Kind.ERASE, "Clear") { field.setText(""); field.requestFocus() })
+        actions.addView(roundBtn(Icons.Kind.CLOSE, "Close") { dismiss() })
         col.addView(actions)
+        // Most-visited grid (v1.8.32, Achour): launcher-style, most
+        // visited first — coloured initial-letter icon + site title.
+        val topSites = mostVisited()
+        if (topSites.isNotEmpty()) {
+            val palette = intArrayOf(
+                0xFF1E88E5.toInt(), 0xFF43A047.toInt(), 0xFFFB8C00.toInt(), 0xFF8E24AA.toInt(),
+                0xFFE53935.toInt(), 0xFF00897B.toInt(), 0xFF5E35B1.toInt(), 0xFF6D4C41.toInt(),
+                0xFF3949AB.toInt(), 0xFF7CB342.toInt(), 0xFFD81B60.toInt(), 0xFF00ACC1.toInt())
+            val grid = android.widget.GridLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = kxPad(30) }
+            }
+            val colW = (resources.displayMetrics.widthPixels * 0.94).toInt()
+            val cellW = kxDp(108)
+            grid.columnCount = (colW / cellW).coerceIn(3, 8)
+            for (v in topSites) {
+                val name = siteName(v.url) ?: v.host
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                    layoutParams = android.widget.GridLayout.LayoutParams().apply { width = cellW }
+                    setPadding(kxPad(6), kxPad(10), kxPad(6), kxPad(10))
+                }
+                cell.addView(TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(kxDp(72), kxDp(72))
+                    gravity = Gravity.CENTER
+                    text = name.firstOrNull()?.uppercase() ?: "?"
+                    textSize = 26f; setTextColor(Color.WHITE)
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(palette[kotlin.math.abs(v.host.hashCode()) % palette.size])
+                    }
+                })
+                cell.addView(TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(cellW - kxPad(10), -2).apply { topMargin = kxPad(6) }
+                    gravity = Gravity.CENTER
+                    text = v.title.takeIf { it.isNotBlank() && it != v.url } ?: name
+                    textSize = 12f; setTextColor(Color.parseColor("#E5E5EA"))
+                    maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                cell.setOnClickListener { web.loadUrl(v.url); dismiss() }
+                grid.addView(cell)
+            }
+            col.addView(grid)
+        }
         overlay.addView(col)
         overlay.setOnClickListener { dismiss() }
         col.setOnClickListener { /* taps on the card must not dismiss */ }
@@ -2912,7 +3009,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         applyAutoClearSites()
-        if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").apply()
+        if (prefs.getBoolean("clear_hist_exit", false)) prefs.edit().remove("history").remove("visits").apply()
         // v1.6.0: leaving private mode, or the clear-on-exit option, wipes traces
         if (prefs.getBoolean("private_mode", false) || prefs.getBoolean("clear_data_exit", false)) wipeTraces()
         DownloadManager.eventListener = null
