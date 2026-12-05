@@ -631,6 +631,7 @@ class MainActivity : Activity() {
     private val REQ_LOCATION = 4244
     private val REQ_IMPORT = 4245
     private val REQ_APPLOCK = 4261
+    private val REQ_DEFBROWSER = 4262
     private val REQ_STORAGE = 4246
     private val uiHandler = Handler(Looper.getMainLooper())
     private var barsHidden = false
@@ -2490,6 +2491,48 @@ class MainActivity : Activity() {
             Toast.LENGTH_LONG).show()
     }
 
+    /** Default-browser shortcut (v1.8.62, Achour): on his unit
+     *  the per-app "Open supported links" toggle is disabled
+     *  (YouTube links can only ever be VERIFIED for Google's own
+     *  app), so the working route is the browser role — every
+     *  unverified web link, YouTube included, goes to the default
+     *  browser. Best path first: the system's role-request dialog
+     *  (API 29+); its result, or older systems, fall back to the
+     *  Default apps settings page. */
+    private fun openDefaultBrowserSettings() {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                val rm = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_BROWSER)) {
+                    if (rm.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER)) {
+                        Toast.makeText(this, "KoniX is already your default browser — YouTube links open here", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    startActivityForResult(
+                        rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_BROWSER), REQ_DEFBROWSER)
+                    return
+                }
+            } catch (e: Exception) { }
+        }
+        openDefaultAppsPage()
+    }
+
+    private fun openDefaultAppsPage() {
+        val candidates = listOf(
+            Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:$packageName"))
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                Toast.makeText(this, "Choose KoniX Light Browser as the Browser app", Toast.LENGTH_LONG).show()
+                return
+            } catch (e: Exception) { }
+        }
+        Toast.makeText(this, "No settings page found — open Settings > Apps > Default apps > Browser and choose KoniX", Toast.LENGTH_LONG).show()
+    }
+
     /** Handle radius settings (v1.8.60, Achour): one slider per
      *  orientation, 3–15 mm in half-millimetre steps, default
      *  6 mm. Changes apply live (arrangeLayout re-runs behind the
@@ -2645,6 +2688,14 @@ class MainActivity : Activity() {
         if (requestCode == KoniXBridge.REQ_CAPTURE || requestCode == KoniXBridge.REQ_PICK ||
             requestCode == KoniXBridge.REQ_BT_ENABLE) {
             if (::bridge.isInitialized) bridge.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        if (requestCode == REQ_DEFBROWSER) {
+            // The role dialog's answer: granted → done; refused →
+            // the manual Default apps page is the remaining route.
+            if (resultCode == RESULT_OK)
+                Toast.makeText(this, "KoniX is now your default browser — YouTube links will open here", Toast.LENGTH_LONG).show()
+            else openDefaultAppsPage()
             return
         }
         if (requestCode == REQ_APPLOCK) {
@@ -3804,6 +3855,7 @@ class MainActivity : Activity() {
                     showTools()
                 },
                 "Open YouTube links in KoniX..." to { openYouTubeDefaultSettings() },
+                "Set KoniX as default browser..." to { openDefaultBrowserSettings() },
                 "Block screenshots & recording: ${if (prefs.getBoolean("secure_screen", true)) "ON" else "OFF"}" to {
                     val on = !prefs.getBoolean("secure_screen", true)
                     prefs.edit().putBoolean("secure_screen", on).apply()
